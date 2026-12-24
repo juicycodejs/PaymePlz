@@ -72,20 +72,19 @@ an `Idempotent-Replayed: true` header, and the money has moved only once.
 4. Run `npm start`. The API is on port 3000, and webhooks are on port 3001.
 5. Razorpay must be able to reach port 3001, and it does not accept localhost
    addresses. Open a tunnel to **port 3001 only**, never 3000. Razorpay blocks many
-   tunnel services and suggests [zrok](https://zrok.io).
+   tunnel services and suggests [zrok](https://zrok.io). With zrok set up, run
+   `zrok2 share public 3001`.
 6. In the Dashboard, add a webhook with the address
    `https://YOUR-TUNNEL/webhooks/razorpay`, your webhook secret, and the events
    `payment.captured`, `refund.processed` and `refund.failed`.
-7. Start a deposit with a wallet id from `npm run seed`:
+7. In another terminal, start a ₹500 deposit into a new wallet:
 
 ```bash
-curl localhost:3000/deposits \
-  -H 'Content-Type: application/json' \
-  -d '{"walletId":"ASHA_ID","amountPaise":"50000"}'
+npm run try-deposit
 ```
 
-8. Open `http://localhost:3000/deposits/DEPOSIT_ID/pay` and pay with one of
-   Razorpay's test methods.
+8. Open the first link it prints and pay by UPI as
+   `success@razorpay`. The second link shows the wallet's balance.
 
 Payments must be captured automatically for the webhook to be sent. If a deposit
 stays unpaid, check the payment capture setting in the Dashboard.
@@ -235,6 +234,7 @@ the rule above depends on. Two small `fetch` calls replace it.
 | `src/api.ts` | Routes, input validation and error responses |
 | `src/server.ts` | Starts and stops the API |
 | `src/seed.ts` | Creates wallets to try the API with |
+| `src/try-deposit.ts` | Starts a test deposit on the running server |
 | `src/db.ts` | Connection pool and transaction helper |
 | `src/migrate.ts` | Applies new migrations |
 | `src/demo.ts` | The example above, runnable |

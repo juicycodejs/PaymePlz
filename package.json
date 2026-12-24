@@ -11,6 +11,7 @@
     "start": "node --env-file-if-exists=.env src/server.ts",
     "migrate": "node src/migrate.ts",
     "seed": "node src/seed.ts",
+    "try-deposit": "node --env-file-if-exists=.env src/try-deposit.ts",
     "demo": "node src/demo.ts",
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc"
