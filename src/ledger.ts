@@ -65,10 +65,12 @@ export async function getWallet(pool: pg.Pool, id: string): Promise<Account> {
   return account;
 }
 
+export type SystemAccount = "gateway" | "outgoing" | "fees" | "payouts";
+
 /** Finds an account the system owns, such as "gateway". */
 export async function systemAccount(
   db: pg.Pool | pg.PoolClient,
-  code: "gateway" | "outgoing",
+  code: SystemAccount,
 ): Promise<string> {
   const { rows } = await db.query<{ id: string }>("SELECT id FROM accounts WHERE code = $1", [code]);
   if (!rows[0]) throw new Error(`System account "${code}" is missing. Run the migrations.`);

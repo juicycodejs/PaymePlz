@@ -115,6 +115,11 @@ It finishes work that was cut off, which is safe to do more than once:
 - credits payments whose webhook was lost
 - completes refunds whose webhook was lost, and sends again any that never arrived
 - finishes withdrawals that stopped halfway
+- records Razorpay's fee, if it was not known when the payment was credited
+
+Then it compares the total held at Razorpay with the ledger. It skips this while a
+refund is on its way or the balance is changing, because the two differ for a good
+reason then.
 
 It only reports what should be impossible:
 
@@ -128,6 +133,7 @@ It only reports what should be impossible:
 | `payment_differs` | We credited a different amount |
 | `refund_differs`, `unknown_refund` | The two sides disagree about a refund |
 | `refund_stuck`, `withdrawal_stuck` | It could not be finished; try again later |
+| `total_differs` | The balance at Razorpay is not what the ledger says |
 | `balance_drift` | A stored balance does not match its entries |
 
 ## API
@@ -177,11 +183,12 @@ A transaction is a set of entries whose debits equal its credits. When Asha adds
 
 | Transaction | Debit | Credit |
 |---|---|---|
-| Asha adds money | Gateway ₹500.00 | Asha ₹500.00 |
+| Asha adds money | Gateway ₹488.20, Fees ₹11.80 | Asha ₹500.00 |
 | Lunch | Asha ₹120.50 | Ravi ₹120.50 |
 
 A wallet is a **liability**, because it is money we owe the user. That is why a
 debit lowers it. Money held at the gateway is an **asset**, so a debit raises it.
+Razorpay's fee is an **expense**: Asha gets the full ₹500, and we pay the ₹11.80.
 
 ## Design decisions
 
@@ -230,7 +237,7 @@ transaction can include it. So the money is first held, then sent:
 | Step | Debit | Credit |
 |---|---|---|
 | Hold | Wallet | Outgoing |
-| Settle, once it has left | Outgoing | Gateway |
+| Settle, once it has left | Outgoing | Gateway (refunds) or Payouts (withdrawals) |
 | Release, if it failed | Outgoing | Wallet |
 
 **No reply is not a failure.** If Razorpay times out, the refund may have happened.
@@ -240,6 +247,14 @@ request uses the same key, so Razorpay refunds once.
 **Reconciliation finishes, but does not guess.** Unfinished work goes through the same
 functions as webhooks and retries, so it cannot be applied twice. A real disagreement
 is only reported, because an automatic correction could hide theft or a bug.
+
+**Totals are compared, not only items.** Every payment can match while the balance does
+not. That happened here: before fees were recorded, each payment agreed, but Razorpay
+held ₹23.60 less than the ledger said.
+
+**The gateway account may go below zero, and wallets may not.** Wallets are ours to
+control. The gateway account only mirrors Razorpay, so refusing to record what has
+already happened there would just make the ledger wrong.
 
 **Our records are read before Razorpay's.** Anything we have recorded must then be on
 their side. In the other order, a payment arriving in between would look like an error.
@@ -251,10 +266,10 @@ the rule above depends on. Two small `fetch` calls replace it.
 
 - Withdrawals are simulated. Real payouts need RazorpayX, a separate product.
 - Reconciliation runs when you start it. A deployment would run it on a schedule.
-- Razorpay's fees are not recorded yet, so the gateway account shows the full amount.
-  Razorpay really holds less: in test mode, a ₹500 payment left ₹488.20. A full refund
-  was then refused with only "invalid request sent". It worked once the account held
-  enough.
+- Money that Razorpay pays into a bank account (a settlement) is not recorded. The
+  totals would differ after one. Only test keys are allowed, so no bank is involved.
+- A refund can be refused with only "invalid request sent" if the balance at Razorpay
+  is too low. Fees make this easy to meet: a ₹500 payment leaves ₹488.20.
 - Only whole deposits can be refunded. Refunds made in the Razorpay Dashboard are
   reported by reconciliation, but the ledger does not follow them.
 - There is no login, so anyone who can reach the API can move money. The server
@@ -288,6 +303,7 @@ the rule above depends on. Two small `fetch` calls replace it.
 | `src/try-deposit.ts` | Starts a test deposit on the running server |
 | `src/dev-db.ts` | Runs a local Postgres without Docker |
 | `src/db.ts` | Connection pool and transaction helper |
+| `migrations/004_fees.sql` | Fees, and an account for simulated payouts |
 | `src/migrate.ts` | Applies new migrations |
 | `src/demo.ts` | The example above, runnable |
 | `test/ledger.test.ts` | Ledger tests, including races and direct SQL attacks |

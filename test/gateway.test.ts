@@ -4,7 +4,7 @@ import { after, afterEach, before, test } from "node:test";
 import type { FastifyInstance } from "fastify";
 import type pg from "pg";
 import { buildApi } from "../src/api.ts";
-import { findBalanceDrift, systemAccount } from "../src/ledger.ts";
+import { findBalanceDrift, type SystemAccount, systemAccount } from "../src/ledger.ts";
 import { razorpayConfig } from "../src/razorpay.ts";
 import { buildWebhookServer } from "../src/webhooks.ts";
 import { type SendPayout, simulatedPayout } from "../src/withdrawals.ts";
@@ -37,7 +37,7 @@ afterEach(async () => {
 });
 
 const balance = (id: string) => helpers.balance(pool, id);
-const system = async (code: "gateway" | "outgoing") => balance(await systemAccount(pool, code));
+const system = async (code: SystemAccount) => balance(await systemAccount(pool, code));
 
 async function call(url: string, payload?: object, headers: Record<string, string> = {}) {
   const method = payload ? "POST" : "GET";
@@ -99,6 +99,24 @@ test("a deposit is credited by the webhook, not before", async () => {
   assert.equal(await balance(deposit.wallet), 500_00n);
   assert.equal(await system("gateway"), gatewayBefore + 500_00n);
   assert.equal((await call(`/deposits/${deposit.id}`)).body.status, "paid");
+});
+
+test("the user gets the full amount and we pay Razorpay's fee", async () => {
+  const [gateway, fees] = [await system("gateway"), await system("fees")];
+  const { wallet, order } = await startDeposit();
+  await deliver(paymentCaptured(order, "pay_with_fee", 11_80));
+  assert.equal(await balance(wallet), 500_00n);
+  assert.equal(await system("gateway"), gateway + 488_20n);
+  assert.equal(await system("fees"), fees + 11_80n);
+});
+
+test("many deposits with fees at once do not deadlock", async () => {
+  const deposits = [];
+  for (let i = 0; i < 40; i++) deposits.push(await startDeposit());
+  const results = await Promise.all(
+    deposits.map(({ order }) => deliver(paymentCaptured(order, undefined, 11_80))),
+  );
+  assert.ok(results.every((r) => r.outcome === "applied"));
 });
 
 test("the same webhook sent 10 times at once credits the user once", async () => {
@@ -247,7 +265,7 @@ const withdraw = (payload: object, key: string = randomUUID()) =>
 
 test("a withdrawal pays out once, however often it is sent", async () => {
   const { wallet } = await paidDeposit();
-  const gateway = await system("gateway");
+  const [gateway, payouts] = [await system("gateway"), await system("payouts")];
   const request = { walletId: wallet, amountPaise: "20000", upiId: "asha@upi" };
   const key = randomUUID();
 
@@ -255,7 +273,8 @@ test("a withdrawal pays out once, however often it is sent", async () => {
   assert.ok(results.every((r) => r.status === 202 && r.body.status === "processed"));
   assert.equal(new Set(results.map((r) => r.body.id)).size, 1);
   assert.equal(await balance(wallet), 300_00n);
-  assert.equal(await system("gateway"), gateway - 200_00n);
+  assert.equal(await system("payouts"), payouts - 200_00n);
+  assert.equal(await system("gateway"), gateway, "simulated money never leaves Razorpay");
 
   const reused = await withdraw({ ...request, amountPaise: "30000" }, key);
   assert.equal(reused.body.code, "idempotency_key_reused");

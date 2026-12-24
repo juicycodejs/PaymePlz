@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, test } from "node:test";
 import type pg from "pg";
 import { refundDeposit, startDeposit } from "../src/deposits.ts";
-import { systemAccount } from "../src/ledger.ts";
+import { type SystemAccount, systemAccount } from "../src/ledger.ts";
 import { reconcile } from "../src/reconcile.ts";
 import { handleEvent } from "../src/webhooks.ts";
 import { withdraw } from "../src/withdrawals.ts";
@@ -27,6 +27,7 @@ afterEach(async () => {
 const run = () => reconcile(pool, razorpay.client, { since: new Date(Date.now() - 60_000) });
 const kinds = async () => (await run()).problems.map((problem) => problem.kind);
 const balance = (id: string) => helpers.balance(pool, id);
+const system = async (code: SystemAccount) => balance(await systemAccount(pool, code));
 const webhook = (event: object) => handleEvent(pool, randomUUID(), event);
 
 async function newDeposit() {
@@ -41,14 +42,17 @@ async function newDeposit() {
 async function paidDeposit() {
   const deposit = await newDeposit();
   const payment = razorpay.pay(deposit.order);
-  assert.equal(await webhook(paymentCaptured(deposit.order, payment.id)), "applied");
+  const event = paymentCaptured(deposit.order, payment.id, payment.fee);
+  assert.equal(await webhook(event), "applied");
   return { ...deposit, payment };
 }
 
 /** Running it a second time must find nothing left to do. */
 async function assertSettled() {
-  const { fixed, problems } = await run();
+  const { fixed, problems, total } = await run();
   assert.deepEqual({ fixed, problems }, { fixed: [], problems: [] });
+  assert.ok(total);
+  assert.equal(total.ledgerPaise, total.razorpayPaise);
 }
 
 test("books that agree are left alone", async () => {
@@ -105,7 +109,8 @@ test("payments that cannot be credited are reported", async () => {
   razorpay.pay(paidTwice.order);
 
   assert.deepEqual((await kinds()).sort(), [
-    "not_captured", "not_credited", "not_credited", "refunded_elsewhere", "unknown_payment",
+    "not_captured", "not_credited", "not_credited", "refunded_elsewhere", "total_differs",
+    "unknown_payment",
   ]);
   for (const { wallet } of [waiting, wrongAmount, refunded]) assert.equal(await balance(wallet), 0n);
   assert.equal(await balance(paidTwice.wallet), 500_00n);
@@ -114,13 +119,13 @@ test("payments that cannot be credited are reported", async () => {
 test("a credit with no payment behind it is reported", async () => {
   const { order } = await newDeposit();
   await webhook(paymentCaptured(order, "pay_invented"));
-  assert.deepEqual(await kinds(), ["payment_missing"]);
+  assert.deepEqual(await kinds(), ["payment_missing", "total_differs"]);
 });
 
 test("a credit for the wrong amount is reported", async () => {
   const { payment } = await paidDeposit();
   payment.amount = 400_00;
-  assert.deepEqual(await kinds(), ["payment_differs"]);
+  assert.deepEqual(await kinds(), ["payment_differs", "total_differs"]);
 });
 
 test("refunds whose webhooks were lost are finished", async () => {
@@ -133,7 +138,7 @@ test("refunds whose webhooks were lost are finished", async () => {
   assert.equal((await run()).fixed.length, 2);
   assert.equal(await balance(good.wallet), 0n);
   assert.equal(await balance(bad.wallet), 500_00n);
-  assert.equal(await balance(await systemAccount(pool, "outgoing")), 0n);
+  assert.equal(await system("outgoing"), 0n);
   await assertSettled();
 });
 
@@ -169,7 +174,7 @@ test("refunds that do not match are reported", async () => {
   razorpay.refunds.set("by-hand", {
     id: "rfnd_by_hand", payment_id: b.payment.id, amount: 100, receipt: null, status: "processed",
   });
-  assert.deepEqual((await kinds()).sort(), ["refund_differs", "unknown_refund"]);
+  assert.deepEqual((await kinds()).sort(), ["refund_differs", "total_differs", "unknown_refund"]);
 });
 
 test("a withdrawal that was cut off is finished once", async () => {
@@ -190,4 +195,70 @@ test("a changed balance is reported", async () => {
   const { wallet } = await paidDeposit();
   await pool.query("UPDATE accounts SET balance_paise = 999999 WHERE id = $1", [wallet]);
   assert.deepEqual(await kinds(), ["balance_drift"]);
+});
+
+test("a fee that was not known at first is recorded once", async () => {
+  const { wallet, order } = await newDeposit();
+  const payment = razorpay.pay(order);
+  await webhook(paymentCaptured(order, payment.id, null));
+  assert.equal(await system("gateway"), 500_00n);
+
+  const reports = await Promise.all([run(), run(), run()]);
+  assert.equal(reports.flatMap((report) => report.fixed).length, 1);
+  assert.equal(await system("gateway"), 488_20n);
+  assert.equal(await system("fees"), 11_80n);
+  assert.equal(await balance(wallet), 500_00n);
+  await assertSettled();
+});
+
+test("a charge nobody told us about is reported", async () => {
+  await paidDeposit();
+  await assertSettled();
+  razorpay.unexplainedPaise = -100;
+  const { problems } = await run();
+  assert.equal(problems[0]?.kind, "total_differs");
+  assert.equal(problems[0]?.detail, "Razorpay holds ₹487.20, but the ledger says ₹488.20");
+});
+
+test("totals are not compared while a refund is on its way", async () => {
+  const deposit = await paidDeposit();
+  await paidDeposit();
+  const { id } = await refundDeposit(pool, razorpay.client, deposit.id);
+  const { total, problems } = await run();
+  assert.equal(total, null);
+  assert.deepEqual(problems, []);
+
+  razorpay.refunds.get(id)!.status = "processed";
+  assert.equal((await run()).fixed.length, 1);
+  await assertSettled();
+});
+
+test("totals are not compared if the balance moves during the check", async () => {
+  const { wallet } = await paidDeposit();
+  const request = { walletId: wallet, amountPaise: 1_00n, upiId: "asha@upi" };
+  await assert.rejects(withdraw(pool, async () => Promise.reject(new Error("x")), "key", request));
+  // Finishing the withdrawal gives us a moment in the middle of the run.
+  const sendPayout = async () => {
+    razorpay.unexplainedPaise = 100_00;
+    return "processed" as const;
+  };
+  const report = await reconcile(pool, razorpay.client, { since: new Date(0), sendPayout });
+  assert.equal(report.total, null);
+  assert.deepEqual(report.problems, []);
+});
+
+test("simulated withdrawals do not change the total", async () => {
+  const { wallet } = await paidDeposit();
+  const send = async () => "processed" as const;
+  await withdraw(pool, send, "key", { walletId: wallet, amountPaise: 1_00n, upiId: "asha@upi" });
+  await assertSettled();
+});
+
+test("the ledger can follow Razorpay below zero", async () => {
+  const { id: depositId } = await paidDeposit();
+  const { id } = await refundDeposit(pool, razorpay.client, depositId);
+  razorpay.refunds.get(id)!.status = "processed";
+  assert.equal(await webhook(refundEvent("processed", id)), "applied");
+  assert.equal(await system("gateway"), -11_80n); // The fee is not given back.
+  await assertSettled();
 });

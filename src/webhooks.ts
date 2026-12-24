@@ -74,6 +74,7 @@ async function apply(client: pg.PoolClient, event: any): Promise<string> {
         orderId: payment.order_id,
         amountPaise: BigInt(payment.amount),
         currency: payment.currency,
+        feePaise: payment.fee == null ? null : BigInt(payment.fee),
       });
     }
     case "refund.processed":

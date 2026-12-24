@@ -86,7 +86,7 @@ export async function withdraw(
     if (rows[0]!.status !== "pending") return { id: withdrawal.id, status: rows[0]!.status };
 
     if (result === "processed") {
-      await settle(client, withdrawal.amountPaise, "Withdrawal completed");
+      await settle(client, "payouts", withdrawal.amountPaise, "Withdrawal completed");
     } else {
       await release(client, withdrawal.holdId, "Withdrawal failed");
     }

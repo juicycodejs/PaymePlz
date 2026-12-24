@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import { withTransaction } from "./db.ts";
-import { getWallet, LedgerError, postWithin, systemAccount } from "./ledger.ts";
+import { type Entry, getWallet, LedgerError, postWithin, systemAccount } from "./ledger.ts";
 import { hold, type PayoutStatus, release, settle } from "./outgoing.ts";
 import { GatewayRejectedError, type Razorpay } from "./razorpay.ts";
 
@@ -105,10 +105,19 @@ export async function refundDeposit(
   }
 }
 
-/** Credits the wallet for a captured payment. Returns what was done, for the record. */
+/**
+ * Credits the wallet for a captured payment. The user gets the full amount, and we
+ * pay Razorpay's fee. Returns what was done, for the record.
+ */
 export async function applyPayment(
   client: pg.PoolClient,
-  payment: { id: string; orderId: string; amountPaise: bigint; currency: string },
+  payment: {
+    id: string;
+    orderId: string;
+    amountPaise: bigint;
+    currency: string;
+    feePaise: bigint | null;
+  },
 ): Promise<string> {
   const { rows } = await client.query<Deposit>(
     `SELECT ${DEPOSIT_COLUMNS} FROM deposits WHERE order_id = $1 FOR UPDATE`,
@@ -122,20 +131,53 @@ export async function applyPayment(
     return "ignored: amount does not match the order";
   }
 
-  const transactionId = await postWithin(client, "Deposit", [
+  // One transaction with three entries, not two transactions. A second one would lock
+  // accounts after the first had, breaking the id order that prevents deadlocks.
+  const fee = payment.feePaise ?? 0n;
+  const entries: Entry[] = [
     {
       accountId: await systemAccount(client, "gateway"),
       direction: "debit",
-      amountPaise: deposit.amountPaise,
+      amountPaise: deposit.amountPaise - fee,
     },
+    { accountId: await systemAccount(client, "fees"), direction: "debit", amountPaise: fee },
     { accountId: deposit.walletId, direction: "credit", amountPaise: deposit.amountPaise },
-  ]);
-  await client.query("UPDATE deposits SET payment_id = $2, transaction_id = $3 WHERE id = $1", [
-    deposit.id,
-    payment.id,
-    transactionId,
-  ]);
+  ];
+  const transactionId = await postWithin(
+    client,
+    "Deposit",
+    entries.filter((entry) => entry.amountPaise !== 0n),
+  );
+  await client.query(
+    "UPDATE deposits SET payment_id = $2, transaction_id = $3, fee_paise = $4 WHERE id = $1",
+    [deposit.id, payment.id, transactionId, payment.feePaise],
+  );
   return "applied";
+}
+
+/** Records a fee that was not known when the deposit was credited, at most once. */
+export async function recordFee(
+  client: pg.PoolClient,
+  depositId: string,
+  feePaise: bigint,
+): Promise<boolean> {
+  const { rows } = await client.query<{ feePaise: bigint | null }>(
+    `SELECT fee_paise AS "feePaise" FROM deposits WHERE id = $1 FOR UPDATE`,
+    [depositId],
+  );
+  if (rows[0]!.feePaise !== null) return false;
+  if (feePaise > 0n) {
+    await postWithin(client, "Razorpay fee", [
+      { accountId: await systemAccount(client, "fees"), direction: "debit", amountPaise: feePaise },
+      {
+        accountId: await systemAccount(client, "gateway"),
+        direction: "credit",
+        amountPaise: feePaise,
+      },
+    ]);
+  }
+  await client.query("UPDATE deposits SET fee_paise = $2 WHERE id = $1", [depositId, feePaise]);
+  return true;
 }
 
 /** Completes a pending refund, or gives the money back to the wallet. */
@@ -158,7 +200,7 @@ export async function finishRefund(
   if (!refund) return "ignored: unknown refund";
   if (refund.status !== "pending") return `ignored: refund already ${refund.status}`;
 
-  if (status === "processed") await settle(client, refund.amountPaise, "Refund completed");
+  if (status === "processed") await settle(client, "gateway", refund.amountPaise, "Refund completed");
   else await release(client, refund.holdId, "Refund failed");
   await client.query("UPDATE refunds SET status = $2 WHERE id = $1", [refundId, status]);
   return "applied";

@@ -2,7 +2,8 @@
 // and can fail:
 //
 //   hold:    wallet -> outgoing     at once, so the user cannot spend it again
-//   settle:  outgoing -> gateway    when the money has really left
+//   settle:  outgoing -> gateway    when the money has really left (refunds)
+//            outgoing -> payouts    the same, for simulated withdrawals
 //   release: outgoing -> wallet     if it could not be sent
 import type pg from "pg";
 import { postWithin, reverseWithin, systemAccount } from "./ledger.ts";
@@ -23,14 +24,15 @@ export async function hold(
 
 export async function settle(
   client: pg.PoolClient,
+  paidFrom: "gateway" | "payouts",
   amountPaise: bigint,
   description: string,
 ): Promise<string> {
   const outgoing = await systemAccount(client, "outgoing");
-  const gateway = await systemAccount(client, "gateway");
+  const source = await systemAccount(client, paidFrom);
   return postWithin(client, description, [
     { accountId: outgoing, direction: "debit", amountPaise },
-    { accountId: gateway, direction: "credit", amountPaise },
+    { accountId: source, direction: "credit", amountPaise },
   ]);
 }
 

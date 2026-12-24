@@ -5,8 +5,8 @@
 // reported, because guessing with money makes a problem worse.
 import type pg from "pg";
 import { createPool, withTransaction } from "./db.ts";
-import { applyPayment, finishRefund, refundDeposit } from "./deposits.ts";
-import { findBalanceDrift } from "./ledger.ts";
+import { applyPayment, finishRefund, recordFee, refundDeposit } from "./deposits.ts";
+import { findBalanceDrift, getAccount, systemAccount } from "./ledger.ts";
 import { migrate } from "./migrate.ts";
 import type { PayoutStatus } from "./outgoing.ts";
 import { Razorpay, razorpayConfig, type RazorpayPayment } from "./razorpay.ts";
@@ -14,6 +14,8 @@ import { type SendPayout, simulatedPayout, withdraw } from "./withdrawals.ts";
 
 export interface Report {
   checked: { payments: number; refunds: number };
+  /** The money held at Razorpay, according to each side. Null if it was not compared. */
+  total: { ledgerPaise: bigint; razorpayPaise: bigint } | null;
   /** Work that had been left unfinished, and is now done. */
   fixed: string[];
   /** Disagreements a person has to look into. */
@@ -26,7 +28,8 @@ export async function reconcile(
   options: { since: Date; sendPayout?: SendPayout },
 ): Promise<Report> {
   const { since, sendPayout = simulatedPayout } = options;
-  const report: Report = { checked: { payments: 0, refunds: 0 }, fixed: [], problems: [] };
+  const report: Report = { checked: { payments: 0, refunds: 0 }, total: null, fixed: [], problems: [] };
+  const balanceAtStart = await razorpay.getBalance();
 
   // Read our side first. Whatever we have already recorded must then be at Razorpay.
   // The other way round, a payment arriving in between would look like a mistake.
@@ -36,12 +39,13 @@ export async function reconcile(
   const now = new Date();
   const payments = await razorpay.listPayments(since, now);
   await checkTheirPayments(pool, payments, report);
-  await checkOurDeposits(razorpay, paidDeposits, payments, report);
+  await checkOurDeposits(pool, razorpay, paidDeposits, payments, report);
 
   await checkOurRefunds(pool, razorpay, ourRefunds, report);
   await checkTheirRefunds(pool, razorpay, { since, now }, report);
 
   await finishWithdrawals(pool, sendPayout, report);
+  await checkTotal(pool, razorpay, balanceAtStart, report);
   for (const { id, storedPaise, actualPaise } of await findBalanceDrift(pool)) {
     const detail = `Balance is stored as ${storedPaise} paise, but its entries add up to ${actualPaise}`;
     report.problems.push({ kind: "balance_drift", id, detail });
@@ -86,6 +90,7 @@ async function checkTheirPayments(
           orderId: payment.order_id!,
           amountPaise: BigInt(payment.amount),
           currency: payment.currency,
+          feePaise: payment.fee === null ? null : BigInt(payment.fee),
         }),
       );
       if (outcome === "applied") {
@@ -102,17 +107,19 @@ interface PaidDeposit {
   paymentId: string;
   orderId: string;
   amountPaise: bigint;
+  feePaise: bigint | null;
 }
 
-/** Did Razorpay really receive every payment we credited? */
+/** Did Razorpay really receive every payment we credited, and do we know its fee? */
 async function checkOurDeposits(
+  pool: pg.Pool,
   razorpay: Razorpay,
   deposits: PaidDeposit[],
   payments: RazorpayPayment[],
   report: Report,
 ): Promise<void> {
   const listed = new Map(payments.map((payment) => [payment.id, payment]));
-  for (const { id, paymentId, orderId, amountPaise } of deposits) {
+  for (const { id, paymentId, orderId, amountPaise, feePaise } of deposits) {
     const payment = listed.get(paymentId) ?? (await razorpay.getPayment(paymentId));
     const problem = (kind: string, detail: string) => report.problems.push({ kind, id, detail });
 
@@ -123,6 +130,11 @@ async function checkOurDeposits(
         "payment_differs",
         `We credited ${amountPaise} paise for ${paymentId}; Razorpay received ${payment.amount}`,
       );
+    } else if (feePaise === null && payment.fee !== null) {
+      const fee = BigInt(payment.fee);
+      if (await withTransaction(pool, (client) => recordFee(client, id, fee))) {
+        report.fixed.push(`Recorded the ${rupees(fee)} fee for payment ${paymentId}`);
+      }
     }
   }
 }
@@ -217,6 +229,35 @@ async function finishWithdrawals(
   }
 }
 
+/**
+ * Compares the whole balance. This catches what checking one item at a time cannot,
+ * such as a charge we do not know about.
+ */
+async function checkTotal(
+  pool: pg.Pool,
+  razorpay: Razorpay,
+  balanceAtStart: bigint,
+  report: Report,
+): Promise<void> {
+  // While money is moving, the two sides differ for a good reason. Do not raise a
+  // false alarm: the next run will compare them.
+  const { rowCount } = await pool.query("SELECT FROM refunds WHERE status = 'pending'");
+  const razorpayPaise = await razorpay.getBalance();
+  if (rowCount !== 0 || razorpayPaise !== balanceAtStart) return;
+
+  const gateway = await getAccount(pool, await systemAccount(pool, "gateway"));
+  report.total = { ledgerPaise: gateway.balancePaise, razorpayPaise };
+  if (razorpayPaise !== gateway.balancePaise) {
+    const detail = `Razorpay holds ${rupees(razorpayPaise)}, but the ledger says ${rupees(gateway.balancePaise)}`;
+    report.problems.push({ kind: "total_differs", id: gateway.id, detail });
+  }
+}
+
+function rupees(paise: bigint): string {
+  const size = paise < 0n ? -paise : paise;
+  return `${paise < 0n ? "-" : ""}₹${size / 100n}.${String(size % 100n).padStart(2, "0")}`;
+}
+
 /** "refunded" counts too: the money did arrive before it went back. */
 function isReceived(payment: RazorpayPayment): boolean {
   return payment.status === "captured" || payment.status === "refunded";
@@ -224,8 +265,10 @@ function isReceived(payment: RazorpayPayment): boolean {
 
 async function loadPaidDeposits(pool: pg.Pool, since: Date): Promise<PaidDeposit[]> {
   const { rows } = await pool.query<PaidDeposit>(
-    `SELECT id, payment_id AS "paymentId", order_id AS "orderId", amount_paise AS "amountPaise"
-     FROM deposits WHERE payment_id IS NOT NULL AND created_at >= $1`,
+    `SELECT id, payment_id AS "paymentId", order_id AS "orderId",
+            amount_paise AS "amountPaise", fee_paise AS "feePaise"
+     FROM deposits
+     WHERE payment_id IS NOT NULL AND (created_at >= $1 OR fee_paise IS NULL)`,
     [since],
   );
   return rows;
@@ -253,12 +296,18 @@ if (import.meta.main) {
   try {
     await migrate(pool);
     const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-    const { checked, fixed, problems } = await reconcile(pool, new Razorpay(config), { since });
+    const { checked, total, fixed, problems } = await reconcile(pool, new Razorpay(config), { since });
 
     console.log(`Checked ${checked.payments} payments and ${checked.refunds} refunds at Razorpay.`);
     for (const line of fixed) console.log(`  FIXED    ${line}`);
     for (const { kind, id, detail } of problems) console.log(`  PROBLEM  ${kind} ${id}: ${detail}`);
-    if (problems.length === 0) console.log("The ledger and Razorpay agree.");
+    if (total) {
+      const { ledgerPaise, razorpayPaise } = total;
+      console.log(`Held at Razorpay: ${rupees(razorpayPaise)}. In the ledger: ${rupees(ledgerPaise)}.`);
+    } else {
+      console.log("Money is still moving, so the totals were not compared. Run this again later.");
+    }
+    if (problems.length === 0) console.log("No problems found.");
     // A non-zero exit code lets a scheduler raise the alarm.
     else process.exitCode = 1;
   } finally {

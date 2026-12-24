@@ -26,6 +26,8 @@ export interface RazorpayPayment {
   order_id: string | null;
   amount: number;
   amount_refunded: number;
+  /** What Razorpay kept, including tax. Empty until the payment is captured. */
+  fee: number | null;
   currency: string;
   status: "created" | "authorized" | "captured" | "refunded" | "failed";
 }
@@ -89,6 +91,12 @@ export class Razorpay {
 
   listRefunds(from: Date, to: Date): Promise<RazorpayRefund[]> {
     return this.#list("/v1/refunds", from, to);
+  }
+
+  /** The money Razorpay holds for us now, after its fees. */
+  async getBalance(): Promise<bigint> {
+    const { balance } = await this.#call("GET", "/v1/balance");
+    return BigInt(balance);
   }
 
   /** One payment, or null if Razorpay has no such payment. */

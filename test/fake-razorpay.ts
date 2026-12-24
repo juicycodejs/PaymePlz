@@ -14,6 +14,8 @@ export async function startFakeRazorpay() {
   const payments: RazorpayPayment[] = [];
   const fake = {
     orders,
+    /** Money added to or taken from the balance for a reason nobody told us. */
+    unexplainedPaise: 0,
     /** Payments that reconciliation can find. Tests add them with `pay`. */
     payments,
     pay(order: { id: string; amount: number }, changes: Partial<RazorpayPayment> = {}) {
@@ -22,6 +24,7 @@ export async function startFakeRazorpay() {
         order_id: order.id,
         amount: order.amount,
         amount_refunded: 0,
+        fee: 11_80,
         currency: "INR",
         status: "captured",
         ...changes,
@@ -79,6 +82,13 @@ export async function startFakeRazorpay() {
   });
   app.get<Page>("/v1/payments", async (request) => page(payments, request.query));
   app.get<Page>("/v1/refunds", async (request) => page([...refunds.values()], request.query));
+  app.get("/v1/balance", async () => {
+    const received = payments.filter(({ status }) => status === "captured" || status === "refunded");
+    const sent = [...refunds.values()].filter(({ status }) => status !== "failed");
+    const net = received.reduce((sum, { amount, fee }) => sum + amount - (fee ?? 0), 0);
+    const balance = sent.reduce((sum, { amount }) => sum - amount, net + fake.unexplainedPaise);
+    return { balance };
+  });
   app.get<{ Params: { id: string } }>("/v1/payments/:id", async (request, reply) => {
     const payment = payments.find(({ id }) => id === request.params.id);
     return payment ?? reply.code(400).send({ error: { description: "The id does not exist" } });
@@ -104,11 +114,12 @@ export const sign = (body: string, secret = SECRET) =>
 export const paymentCaptured = (
   order: { id: string; amount: number },
   paymentId = `pay_${randomUUID()}`,
+  fee: number | null = null,
 ) => ({
   event: "payment.captured",
   payload: {
     payment: {
-      entity: { id: paymentId, order_id: order.id, amount: order.amount, currency: "INR" },
+      entity: { id: paymentId, order_id: order.id, amount: order.amount, currency: "INR", fee },
     },
   },
 });
