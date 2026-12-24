@@ -140,9 +140,10 @@ function addDepositRoutes(app: FastifyInstance, pool: pg.Pool, razorpay: Razorpa
   });
 
   app.post<{ Params: { id: string } }>("/deposits/:id/refund", byId, async (request, reply) => {
-    const { id, status } = await refundDeposit(pool, razorpay, request.params.id);
+    const refund = await refundDeposit(pool, razorpay, request.params.id);
+    if (refund.status === "failed") request.log.warn({ refund }, "refund refused");
     // 202: accepted, but not finished until Razorpay confirms it.
-    return reply.code(202).send({ id, status });
+    return reply.code(202).send(refund);
   });
 }
 

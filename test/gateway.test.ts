@@ -216,7 +216,9 @@ test("a refund webhook may arrive before the refund reply", async () => {
 test("a rejected or failed refund returns the money and can be tried again", async () => {
   const deposit = await paidDeposit();
   razorpay.nextRefund = "reject";
-  assert.equal((await refund(deposit.id)).body.status, "failed");
+  const refused = await refund(deposit.id);
+  assert.equal(refused.body.status, "failed");
+  assert.match(refused.body.reason, /Not enough balance/);
   assert.equal(await balance(deposit.wallet), 500_00n);
 
   const second = await refund(deposit.id);

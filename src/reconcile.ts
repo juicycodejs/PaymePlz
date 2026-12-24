@@ -157,8 +157,9 @@ async function checkOurRefunds(
       if (outcome === "applied") report.fixed.push(`Marked refund ${id} as ${status}`);
     } else if (!theirs) {
       try {
-        const { status } = await refundDeposit(pool, razorpay, refund.depositId);
-        report.fixed.push(`Sent refund ${id} again; it is now ${status}`);
+        const { status, reason } = await refundDeposit(pool, razorpay, refund.depositId);
+        const because = reason ? ` (${reason})` : "";
+        report.fixed.push(`Sent refund ${id} again; it is now ${status}${because}`);
       } catch (error) {
         const detail = `Could not send it again: ${(error as Error).message}`;
         report.problems.push({ kind: "refund_stuck", id, detail });

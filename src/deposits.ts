@@ -58,7 +58,7 @@ export async function refundDeposit(
   pool: pg.Pool,
   razorpay: Razorpay,
   depositId: string,
-): Promise<{ id: string; status: PayoutStatus }> {
+): Promise<{ id: string; status: PayoutStatus; reason?: string }> {
   const { deposit, refund } = await withTransaction(pool, async (client) => {
     // Lock the deposit, so two requests cannot both start a refund.
     const { rows } = await client.query<Deposit>(
@@ -101,7 +101,7 @@ export async function refundDeposit(
     // the money back, or the user would have it twice.
     if (await razorpay.findRefund({ id: refund.id, paymentId: deposit.paymentId! })) return refund;
     await withTransaction(pool, (client) => finishRefund(client, refund.id, "failed"));
-    return { id: refund.id, status: "failed" };
+    return { id: refund.id, status: "failed", reason: error.message };
   }
 }
 
