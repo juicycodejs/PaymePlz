@@ -23,6 +23,10 @@ export class LedgerError extends Error {
   override name = "LedgerError";
 }
 
+export class AccountNotFoundError extends LedgerError {
+  override name = "AccountNotFoundError";
+}
+
 /** The request is fine, but the account cannot cover it. */
 export class InsufficientFundsError extends LedgerError {
   override name = "InsufficientFundsError";
@@ -48,7 +52,7 @@ export async function getAccount(pool: pg.Pool, id: string): Promise<Account> {
     `SELECT ${ACCOUNT_COLUMNS} FROM accounts WHERE id = $1`,
     [id],
   );
-  if (!rows[0]) throw new LedgerError(`Account ${id} does not exist`);
+  if (!rows[0]) throw new AccountNotFoundError(`Account ${id} does not exist`);
   return rows[0];
 }
 
@@ -62,24 +66,31 @@ export function postTransaction(
   );
 }
 
-/** Moves money from one user's wallet to another's. */
-export function transfer(
-  pool: pg.Pool,
-  t: { from: string; to: string; amountPaise: bigint; description: string },
-): Promise<string> {
-  return withTransaction(pool, async (client) => {
-    const { rows } = await client.query<{ id: string }>(
-      "SELECT id FROM accounts WHERE id = ANY($1::uuid[]) AND type <> 'liability'",
-      [[t.from, t.to]],
-    );
-    if (rows[0]) throw new LedgerError(`Account ${rows[0].id} is not a wallet`);
+export interface Transfer {
+  from: string;
+  to: string;
+  amountPaise: bigint;
+  description: string;
+}
 
-    // Wallets are liabilities: a debit lowers what we owe, a credit raises it.
-    return post(client, t.description, [
-      { accountId: t.from, direction: "debit", amountPaise: t.amountPaise },
-      { accountId: t.to, direction: "credit", amountPaise: t.amountPaise },
-    ]);
-  });
+/** Moves money from one user's wallet to another's. */
+export function transfer(pool: pg.Pool, t: Transfer): Promise<string> {
+  return withTransaction(pool, (client) => transferWithin(client, t));
+}
+
+/** The same, as one step of a database transaction the caller has already begun. */
+export async function transferWithin(client: pg.PoolClient, t: Transfer): Promise<string> {
+  const { rows } = await client.query<{ id: string }>(
+    "SELECT id FROM accounts WHERE id = ANY($1::uuid[]) AND type <> 'liability'",
+    [[t.from, t.to]],
+  );
+  if (rows[0]) throw new LedgerError(`Account ${rows[0].id} is not a wallet`);
+
+  // Wallets are liabilities: a debit lowers what we owe, a credit raises it.
+  return post(client, t.description, [
+    { accountId: t.from, direction: "debit", amountPaise: t.amountPaise },
+    { accountId: t.to, direction: "credit", amountPaise: t.amountPaise },
+  ]);
 }
 
 /** Undoes a transaction by posting its mirror image. The original stays as it was. */
@@ -149,7 +160,7 @@ async function post(
 
   for (const entry of entries) {
     const account = byId.get(entry.accountId);
-    if (!account) throw new LedgerError(`Account ${entry.accountId} does not exist`);
+    if (!account) throw new AccountNotFoundError(`Account ${entry.accountId} does not exist`);
     // The no_overdraft constraint also stops this. Checking here gives callers
     // an error they can show to a user.
     if (!account.allowNegative && account.balancePaise + balanceChange(account, entry) < 0n) {

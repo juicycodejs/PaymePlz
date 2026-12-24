@@ -1,47 +1,21 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type pg from "pg";
-import { createPool, DATABASE_URL, withTransaction } from "../src/db.ts";
+import { withTransaction } from "../src/db.ts";
 import {
-  createAccount, findBalanceDrift, getAccount, InsufficientFundsError, LedgerError,
-  postTransaction, reverseTransaction, transfer,
+  findBalanceDrift, InsufficientFundsError, LedgerError, reverseTransaction, transfer,
 } from "../src/ledger.ts";
-import { migrate } from "../src/migrate.ts";
+import * as helpers from "./helpers.ts";
+import { createTestDatabase } from "./helpers.ts";
 
-// Tests get their own database, rebuilt on every run, so they never touch dev data.
-const TEST_DB = "paymeplz_test";
 let pool: pg.Pool;
-
 before(async () => {
-  const admin = createPool();
-  await admin.query(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`);
-  await admin.query(`CREATE DATABASE ${TEST_DB}`);
-  await admin.end();
-
-  const url = new URL(DATABASE_URL);
-  url.pathname = TEST_DB;
-  pool = createPool(url.href);
-  await migrate(pool);
+  pool = await createTestDatabase("paymeplz_test_ledger");
 });
-
 after(() => pool?.end());
 
-const balance = async (id: string) => (await getAccount(pool, id)).balancePaise;
-
-/** A wallet holding `paise`, funded the way a real deposit would be. */
-async function wallet(paise = 0n) {
-  const { id } = await createAccount(pool, { name: "Wallet", type: "liability" });
-  if (paise === 0n) return { id, deposit: "", gateway: "" };
-  const { id: gateway } = await createAccount(pool, { name: "Gateway", type: "asset" });
-  const deposit = await postTransaction(pool, {
-    description: "Deposit",
-    entries: [
-      { accountId: gateway, direction: "debit", amountPaise: paise },
-      { accountId: id, direction: "credit", amountPaise: paise },
-    ],
-  });
-  return { id, deposit, gateway };
-}
+const balance = (id: string) => helpers.balance(pool, id);
+const wallet = (paise?: bigint) => helpers.wallet(pool, paise);
 
 test("a deposit raises both the gateway asset and the wallet", async () => {
   const w = await wallet(500_00n);

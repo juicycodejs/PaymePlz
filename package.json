@@ -8,12 +8,15 @@
     "node": ">=22.18"
   },
   "scripts": {
+    "start": "node src/server.ts",
     "migrate": "node src/migrate.ts",
+    "seed": "node src/seed.ts",
     "demo": "node src/demo.ts",
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc"
   },
   "dependencies": {
+    "fastify": "^5.12.10",
     "pg": "^8.23.1"
   },
   "devDependencies": {
