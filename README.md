@@ -16,15 +16,20 @@ never moves real money. The server refuses to start with a live key.
 
 ## Run it
 
-You need Node.js 22.18 or later, and Docker.
+You need Node.js 22.18 or later.
 
 ```bash
 npm install
 ```
 
+Start the database, and leave it running in its own terminal:
+
 ```bash
-docker compose up -d --wait
+npm run db
 ```
+
+This runs a copy of Postgres that `npm install` downloaded. If you prefer Docker, run
+`docker compose up -d --wait` instead. Then, in another terminal:
 
 ```bash
 npm run demo
@@ -235,6 +240,7 @@ the rule above depends on. Two small `fetch` calls replace it.
 | `src/server.ts` | Starts and stops the API |
 | `src/seed.ts` | Creates wallets to try the API with |
 | `src/try-deposit.ts` | Starts a test deposit on the running server |
+| `src/dev-db.ts` | Runs a local Postgres without Docker |
 | `src/db.ts` | Connection pool and transaction helper |
 | `src/migrate.ts` | Applies new migrations |
 | `src/demo.ts` | The example above, runnable |

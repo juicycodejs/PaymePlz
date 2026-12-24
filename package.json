@@ -8,6 +8,7 @@
     "node": ">=22.18"
   },
   "scripts": {
+    "db": "node src/dev-db.ts",
     "start": "node --env-file-if-exists=.env src/server.ts",
     "migrate": "node src/migrate.ts",
     "seed": "node src/seed.ts",
@@ -23,6 +24,7 @@
   "devDependencies": {
     "@types/node": "^22.20.8",
     "@types/pg": "^8.23.1",
+    "embedded-postgres": "16.16.0-beta.19",
     "typescript": "^7.1.2"
   }
 }
