@@ -97,6 +97,9 @@ export async function refundDeposit(
     return refund;
   } catch (error) {
     if (!(error instanceof GatewayRejectedError)) throw error;
+    // A repeat can be refused because an earlier attempt worked. Look before giving
+    // the money back, or the user would have it twice.
+    if (await razorpay.findRefund({ id: refund.id, paymentId: deposit.paymentId! })) return refund;
     await withTransaction(pool, (client) => finishRefund(client, refund.id, "failed"));
     return { id: refund.id, status: "failed" };
   }

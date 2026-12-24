@@ -1,6 +1,6 @@
 import { createHmac, randomUUID } from "node:crypto";
 import Fastify from "fastify";
-import { Razorpay } from "../src/razorpay.ts";
+import { Razorpay, type RazorpayPayment, type RazorpayRefund } from "../src/razorpay.ts";
 
 const SECRET = "test-webhook-secret";
 
@@ -10,9 +10,25 @@ const SECRET = "test-webhook-secret";
  */
 export async function startFakeRazorpay() {
   const orders: { id: string; amount: number; receipt: string }[] = [];
-  const refunds = new Map<string, { id: string; receipt: string }>();
+  const refunds = new Map<string, RazorpayRefund>();
+  const payments: RazorpayPayment[] = [];
   const fake = {
     orders,
+    /** Payments that reconciliation can find. Tests add them with `pay`. */
+    payments,
+    pay(order: { id: string; amount: number }, changes: Partial<RazorpayPayment> = {}) {
+      const payment: RazorpayPayment = {
+        id: `pay_${randomUUID()}`,
+        order_id: order.id,
+        amount: order.amount,
+        amount_refunded: 0,
+        currency: "INR",
+        status: "captured",
+        ...changes,
+      };
+      payments.push(payment);
+      return payment;
+    },
     /** One entry per refund really made, by idempotency key. */
     refunds,
     /**
@@ -36,17 +52,40 @@ export async function startFakeRazorpay() {
     orders.push(order);
     return order;
   });
-  app.post<{ Body: { receipt: string } }>("/v1/payments/:id/refund", async (request, reply) => {
+  app.post<{
+    Params: { id: string };
+    Body: { amount: number; receipt: string };
+  }>("/v1/payments/:id/refund", async (request, reply) => {
     const behavior = fake.nextRefund;
     fake.nextRefund = "ok";
     if (behavior === "reject") {
       return reply.code(400).send({ error: { description: "Not enough balance" } });
     }
     const key = request.headers["x-refund-idempotency"] as string;
-    const refund = refunds.get(key) ?? { id: `rfnd_${randomUUID()}`, ...request.body };
+    const refund: RazorpayRefund = refunds.get(key) ?? {
+      id: `rfnd_${randomUUID()}`,
+      payment_id: request.params.id,
+      status: "pending",
+      ...request.body,
+    };
     refunds.set(key, refund);
-    await fake.beforeReply(refund.receipt);
+    await fake.beforeReply(refund.receipt!);
     return behavior === "lose-reply" ? reply.code(500).send({}) : refund;
+  });
+
+  type Page = { Querystring: { count: string; skip?: string } };
+  const page = (items: unknown[], { count, skip = "0" }: Page["Querystring"]) => ({
+    items: items.slice(Number(skip), Number(skip) + Math.min(Number(count), 100)),
+  });
+  app.get<Page>("/v1/payments", async (request) => page(payments, request.query));
+  app.get<Page>("/v1/refunds", async (request) => page([...refunds.values()], request.query));
+  app.get<{ Params: { id: string } }>("/v1/payments/:id", async (request, reply) => {
+    const payment = payments.find(({ id }) => id === request.params.id);
+    return payment ?? reply.code(400).send({ error: { description: "The id does not exist" } });
+  });
+  app.get<Page & { Params: { id: string } }>("/v1/payments/:id/refunds", async (request) => {
+    const own = [...refunds.values()].filter((r) => r.payment_id === request.params.id);
+    return page(own, request.query);
   });
 
   const baseUrl = await app.listen({ host: "127.0.0.1", port: 0 });

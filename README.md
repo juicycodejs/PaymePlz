@@ -11,7 +11,7 @@ never moves real money. The server refuses to start with a live key.
 - [x] **1. Ledger core:** accounts, balanced transactions, transfers, reversals
 - [x] **2. Safe transfers:** HTTP API, idempotency keys, 1,000-request concurrency tests
 - [x] **3. Gateway integration:** deposits, refunds, signed webhooks, simulated withdrawals
-- [ ] **4. Reconciliation:** compare the ledger with the gateway's records
+- [x] **4. Reconciliation:** compare the ledger with the gateway's records
 - [ ] **5. Proof:** dashboard, load and crash tests, live demo
 
 ## Run it
@@ -93,6 +93,42 @@ npm run try-deposit
 
 Payments must be captured automatically for the webhook to be sent. If a deposit
 stays unpaid, check the payment capture setting in the Dashboard.
+
+### Without a tunnel
+
+You can skip steps 5 and 6. Pay as above, then ask Razorpay what was paid:
+
+```bash
+npm run reconcile
+```
+
+It credits every payment whose webhook never arrived.
+
+## Reconciliation
+
+`npm run reconcile` compares the last 7 days with Razorpay's records. Use
+`npm run reconcile -- 30` for 30 days. It exits with code 1 if it finds a problem, so
+a scheduler can run it and raise an alarm.
+
+It finishes work that was cut off, which is safe to do more than once:
+
+- credits payments whose webhook was lost
+- completes refunds whose webhook was lost, and sends again any that never arrived
+- finishes withdrawals that stopped halfway
+
+It only reports what should be impossible:
+
+| Problem | Meaning |
+|---|---|
+| `unknown_payment` | Razorpay received money for an order we do not have |
+| `not_captured` | The user paid, but the payment was never captured |
+| `not_credited` | The amount is wrong, or the order was paid twice |
+| `refunded_elsewhere` | A payment we never credited was already refunded |
+| `payment_missing` | We credited a payment that Razorpay did not receive |
+| `payment_differs` | We credited a different amount |
+| `refund_differs`, `unknown_refund` | The two sides disagree about a refund |
+| `refund_stuck`, `withdrawal_stuck` | It could not be finished; try again later |
+| `balance_drift` | A stored balance does not match its entries |
 
 ## API
 
@@ -201,17 +237,23 @@ transaction can include it. So the money is first held, then sent:
 Giving the money back could pay the user twice, so it stays held. Repeating the
 request uses the same key, so Razorpay refunds once.
 
+**Reconciliation finishes, but does not guess.** Unfinished work goes through the same
+functions as webhooks and retries, so it cannot be applied twice. A real disagreement
+is only reported, because an automatic correction could hide theft or a bug.
+
+**Our records are read before Razorpay's.** Anything we have recorded must then be on
+their side. In the other order, a payment arriving in between would look like an error.
+
 **The Razorpay SDK is not used.** It drops the `X-Refund-Idempotency` header that
 the rule above depends on. Two small `fetch` calls replace it.
 
 ## Known limitations
 
 - Withdrawals are simulated. Real payouts need RazorpayX, a separate product.
-- A missed webhook leaves a deposit unpaid, and an interrupted refund waits until
-  someone repeats the request. Reconciliation will find both in milestone 4.
+- Reconciliation runs when you start it. A deployment would run it on a schedule.
 - Razorpay's fees are not recorded yet, so the gateway account shows the full amount.
 - Only whole deposits can be refunded. Refunds made in the Razorpay Dashboard are
-  recorded as events, but the ledger does not follow them.
+  reported by reconciliation, but the ledger does not follow them.
 - There is no login, so anyone who can reach the API can move money. The server
   only listens on `127.0.0.1` for this reason. Login must come before deployment.
 - Idempotency keys are shared by all clients and never expire. Use random UUIDs.
@@ -235,6 +277,7 @@ the rule above depends on. Two small `fetch` calls replace it.
 | `src/deposits.ts` | Deposits and refunds |
 | `src/withdrawals.ts` | Withdrawals, and the simulated payout |
 | `src/outgoing.ts` | Hold, settle and release |
+| `src/reconcile.ts` | Compares the ledger with Razorpay |
 | `src/pay-page.ts` | The browser payment page |
 | `src/api.ts` | Routes, input validation and error responses |
 | `src/server.ts` | Starts and stops the API |
@@ -247,4 +290,5 @@ the rule above depends on. Two small `fetch` calls replace it.
 | `test/ledger.test.ts` | Ledger tests, including races and direct SQL attacks |
 | `test/api.test.ts` | API tests, including retries and 1,000 parallel requests |
 | `test/gateway.test.ts` | Gateway tests: duplicate, forged and late webhooks, lost replies |
+| `test/reconcile.test.ts` | Plants each kind of mismatch and checks it is found |
 | `test/fake-razorpay.ts` | A stand-in for Razorpay that can be told to fail |
