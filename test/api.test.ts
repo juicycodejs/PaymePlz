@@ -27,7 +27,7 @@ const balance = (id: string) => helpers.balance(pool, id);
 const wallet = (paise?: bigint) => helpers.wallet(pool, paise);
 
 async function send(body: Record<string, unknown>, key: string | null = randomUUID()) {
-  const response = await fetch(`${url}/transfers`, {
+  const response = await fetchWithRetry(`${url}/transfers`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...(key && { "Idempotency-Key": key }) },
     body: JSON.stringify({ description: "Test", ...body }),
@@ -37,6 +37,22 @@ async function send(body: Record<string, unknown>, key: string | null = randomUU
     replayed: response.headers.get("Idempotent-Replayed") === "true",
     body: (await response.json()) as { transactionId?: string; code?: string },
   };
+}
+
+/**
+ * Windows refuses connections when about 200 are already waiting to be accepted. A
+ * refused request never reached the server, so try again, as a real client would.
+ */
+async function fetchWithRetry(address: string, options: RequestInit): Promise<Response> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fetch(address, options);
+    } catch (error) {
+      const { code } = (error as { cause?: { code?: string } }).cause ?? {};
+      if (code !== "ECONNREFUSED" || attempt === 20) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+    }
+  }
 }
 
 async function countTransactions(description: string): Promise<number> {
