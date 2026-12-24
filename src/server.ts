@@ -7,7 +7,11 @@ import { buildWebhookServer } from "./webhooks.ts";
 const config = razorpayConfig(process.env);
 const razorpay = config && new Razorpay(config);
 const pool = createPool();
-const app = buildApi(pool, { razorpay, logger: true });
+const app = await buildApi(pool, {
+  razorpay,
+  secureCookies: process.env.NODE_ENV === "production",
+  logger: true,
+});
 const servers = [app];
 // Without a listener, losing an idle database connection would crash the process.
 pool.on("error", (error) => app.log.error(error));
@@ -22,7 +26,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
   });
 }
 
-// Local only: there is no login yet, so anyone who can connect can move money.
+// Local only, until the app is deployed behind HTTPS.
 await app.listen({ host: "127.0.0.1", port: Number(process.env.PORT ?? 3000) });
 
 if (razorpay) {

@@ -15,6 +15,7 @@ export function payPage(deposit: Deposit, keyId: string): string {
 <p>Test mode: no real money moves.</p>
 <button id="pay" style="font: inherit; padding: .6rem 1.4rem">Pay with Razorpay</button>
 <p id="status" role="status"></p>
+<p><a href="/">Back to your wallet</a></p>
 <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
 <script>
   const status = document.getElementById("status");
@@ -26,12 +27,12 @@ export function payPage(deposit: Deposit, keyId: string): string {
     for (let i = 0; i < 60; i++) {
       const deposit = await (await fetch("/deposits/${deposit.id}")).json();
       if (deposit.status === "paid") {
-        status.textContent = "Done. The money is in the wallet.";
+        status.textContent = "Done. The money is in your wallet.";
         return;
       }
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
-    status.textContent = "No webhook yet. Check the tunnel and the webhook settings.";
+    status.textContent = "No webhook yet. Run npm run reconcile to credit it.";
   }
 
   document.getElementById("pay").onclick = () =>

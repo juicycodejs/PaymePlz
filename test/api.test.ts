@@ -6,7 +6,7 @@ import type pg from "pg";
 import { buildApi } from "../src/api.ts";
 import { findBalanceDrift } from "../src/ledger.ts";
 import * as helpers from "./helpers.ts";
-import { createTestDatabase } from "./helpers.ts";
+import { createTestDatabase, owners } from "./helpers.ts";
 
 let pool: pg.Pool;
 let app: FastifyInstance;
@@ -14,7 +14,7 @@ let url: string;
 
 before(async () => {
   pool = await createTestDatabase("paymeplz_test_api");
-  app = buildApi(pool);
+  app = await buildApi(pool);
   // A real server on a free port, so the tests use real network requests.
   url = await app.listen({ host: "127.0.0.1", port: 0 });
 });
@@ -26,11 +26,19 @@ after(async () => {
 const balance = (id: string) => helpers.balance(pool, id);
 const wallet = (paise?: bigint) => helpers.wallet(pool, paise);
 
-async function send(body: Record<string, unknown>, key: string | null = randomUUID()) {
+/** Sends money as the owner of wallet `from`, to the owner of wallet `to`. */
+async function send(
+  { from, to, ...body }: { from: string; to: string; [field: string]: unknown },
+  key: string | null = randomUUID(),
+) {
   const response = await fetchWithRetry(`${url}/transfers`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...(key && { "Idempotency-Key": key }) },
-    body: JSON.stringify({ description: "Test", ...body }),
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: owners.get(from)!.cookie,
+      ...(key && { "Idempotency-Key": key }),
+    },
+    body: JSON.stringify({ to: owners.get(to)?.email ?? to, description: "Test", ...body }),
   });
   return {
     status: response.status,
@@ -62,23 +70,6 @@ async function countTransactions(description: string): Promise<number> {
   );
   return rows[0].n;
 }
-
-test("a wallet can be created and read", async () => {
-  const created = await fetch(`${url}/wallets`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: "Asha" }),
-  });
-  assert.equal(created.status, 201);
-  const wallet = (await created.json()) as { id: string };
-  const read = await fetch(`${url}/wallets/${wallet.id}`);
-  assert.deepEqual(await read.json(), { id: wallet.id, name: "Asha", balancePaise: "0" });
-});
-
-test("internal accounts are not visible as wallets", async () => {
-  const { gateway } = await wallet(1_00n);
-  assert.equal((await fetch(`${url}/wallets/${gateway}`)).status, 404);
-});
 
 test("a retried transfer moves the money once", async () => {
   const [a, b] = [await wallet(100_00n), await wallet()];
@@ -127,6 +118,16 @@ test("a key cannot be reused for a different transfer", async () => {
   assert.equal(await balance(b.id), 1_00n);
 });
 
+test("two users can use the same key without affecting each other", async () => {
+  const [a, b, c] = [await wallet(1_00n), await wallet(1_00n), await wallet()];
+  const key = randomUUID();
+  assert.equal((await send({ from: a.id, to: c.id, amountPaise: "100" }, key)).status, 201);
+  const other = await send({ from: b.id, to: c.id, amountPaise: "100" }, key);
+  assert.equal(other.status, 201);
+  assert.equal(other.replayed, false);
+  assert.equal(await balance(c.id), 2_00n);
+});
+
 test("a failed transfer does not use up its key", async () => {
   const [a, b, c] = [await wallet(), await wallet(), await wallet(5_00n)];
   const request = { from: a.id, to: b.id, amountPaise: "500" };
@@ -149,11 +150,10 @@ test("bad requests are refused", async () => {
   for (const amountPaise of [100, "0", "-5", "1.5", "1e3", "", null]) {
     assert.equal((await send({ ...good, amountPaise })).status, 400, `amount ${amountPaise}`);
   }
-  assert.equal((await send({ ...good, from: "me" })).status, 400, "not a UUID");
+  assert.equal((await send({ ...good, to: "me" })).status, 400, "not an email");
   assert.equal((await send({ ...good, currency: "USD" })).status, 400, "unknown field");
   assert.equal((await send({ ...good, to: a.id })).status, 400, "to self");
-  assert.equal((await send({ ...good, from: a.gateway })).status, 400, "not a wallet");
-  assert.equal((await send({ ...good, to: randomUUID() })).status, 404, "unknown wallet");
+  assert.equal((await send({ ...good, to: "nobody@example.com" })).status, 404, "unknown user");
   assert.equal(await balance(a.id), 100_00n);
 });
 

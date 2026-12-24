@@ -4,13 +4,13 @@ import { after, afterEach, before, test } from "node:test";
 import type { FastifyInstance } from "fastify";
 import type pg from "pg";
 import { buildApi } from "../src/api.ts";
-import { findBalanceDrift, type SystemAccount, systemAccount } from "../src/ledger.ts";
+import { findBalanceDrift, type SystemAccount, systemAccount, transfer } from "../src/ledger.ts";
 import { razorpayConfig } from "../src/razorpay.ts";
 import { buildWebhookServer } from "../src/webhooks.ts";
 import { type SendPayout, simulatedPayout } from "../src/withdrawals.ts";
 import { paymentCaptured, refundEvent, sign, startFakeRazorpay } from "./fake-razorpay.ts";
 import * as helpers from "./helpers.ts";
-import { createTestDatabase } from "./helpers.ts";
+import { createTestDatabase, owners } from "./helpers.ts";
 
 let pool: pg.Pool;
 let razorpay: Awaited<ReturnType<typeof startFakeRazorpay>>;
@@ -21,7 +21,7 @@ let sendPayout: SendPayout = simulatedPayout;
 before(async () => {
   pool = await createTestDatabase("paymeplz_test_gateway");
   razorpay = await startFakeRazorpay();
-  api = buildApi(pool, { razorpay: razorpay.client, sendPayout: (p) => sendPayout(p) });
+  api = await buildApi(pool, { razorpay: razorpay.client, sendPayout: (p) => sendPayout(p) });
   webhooks = buildWebhookServer(pool, razorpay.client);
 });
 after(async () => {
@@ -39,8 +39,15 @@ afterEach(async () => {
 const balance = (id: string) => helpers.balance(pool, id);
 const system = async (code: SystemAccount) => balance(await systemAccount(pool, code));
 
-async function call(url: string, payload?: object, headers: Record<string, string> = {}) {
+/** Calls the API as the owner of a wallet. */
+async function call(
+  walletId: string,
+  url: string,
+  payload?: object,
+  extra: Record<string, string> = {},
+) {
   const method = payload ? "POST" : "GET";
+  const headers = { Cookie: owners.get(walletId)!.cookie, ...extra };
   const response = await api.inject({ method, url, headers, ...(payload && { payload }) });
   return { status: response.statusCode, body: response.json() };
 }
@@ -66,7 +73,7 @@ async function deliver(
 
 async function startDeposit(amountPaise = "50000") {
   const wallet = await helpers.wallet(pool);
-  const { status, body } = await call("/deposits", { walletId: wallet.id, amountPaise });
+  const { status, body } = await call(wallet.id, "/deposits", { amountPaise });
   assert.equal(status, 201);
   return { id: body.id, wallet: wallet.id, order: razorpay.orders.at(-1)! };
 }
@@ -77,7 +84,8 @@ async function paidDeposit() {
   return deposit;
 }
 
-const refund = (depositId: string) => call(`/deposits/${depositId}/refund`, {});
+const refund = ({ id, wallet }: { id: string; wallet: string }) =>
+  call(wallet, `/deposits/${id}/refund`, {});
 
 test("live keys and half-finished settings are refused", () => {
   const env = { RAZORPAY_KEY_SECRET: "s", RAZORPAY_WEBHOOK_SECRET: "w" };
@@ -93,12 +101,12 @@ test("a deposit is credited by the webhook, not before", async () => {
   assert.equal(deposit.order.amount, 50000);
   assert.equal(deposit.order.receipt, deposit.id);
   assert.equal(await balance(deposit.wallet), 0n);
-  assert.equal((await call(`/deposits/${deposit.id}`)).body.status, "waiting_for_payment");
+  assert.equal((await call(deposit.wallet, `/deposits/${deposit.id}`)).body.status, "waiting_for_payment");
 
   assert.equal((await deliver(paymentCaptured(deposit.order))).outcome, "applied");
   assert.equal(await balance(deposit.wallet), 500_00n);
   assert.equal(await system("gateway"), gatewayBefore + 500_00n);
-  assert.equal((await call(`/deposits/${deposit.id}`)).body.status, "paid");
+  assert.equal((await call(deposit.wallet, `/deposits/${deposit.id}`)).body.status, "paid");
 });
 
 test("the user gets the full amount and we pay Razorpay's fee", async () => {
@@ -182,7 +190,7 @@ test("a refund holds the money first and completes on the webhook", async () => 
   const deposit = await paidDeposit();
   const [gateway, outgoing] = [await system("gateway"), await system("outgoing")];
 
-  const { status, body } = await refund(deposit.id);
+  const { status, body } = await refund(deposit);
   assert.equal(status, 202);
   assert.equal(body.status, "pending");
   assert.equal(await balance(deposit.wallet), 0n);
@@ -195,13 +203,13 @@ test("a refund holds the money first and completes on the webhook", async () => 
   assert.equal(await system("outgoing"), outgoing);
   assert.equal(await system("gateway"), gateway - 500_00n);
 
-  assert.deepEqual((await refund(deposit.id)).body, { id: body.id, status: "processed" });
+  assert.deepEqual((await refund(deposit)).body, { id: body.id, status: "processed" });
 });
 
 test("10 refund requests at once make one refund", async () => {
   const deposit = await paidDeposit();
   const made = razorpay.refunds.size;
-  const results = await Promise.all(Array.from({ length: 10 }, () => refund(deposit.id)));
+  const results = await Promise.all(Array.from({ length: 10 }, () => refund(deposit)));
   assert.equal(new Set(results.map((r) => r.body.id)).size, 1);
   assert.equal(razorpay.refunds.size, made + 1);
   assert.equal(await balance(deposit.wallet), 0n);
@@ -212,11 +220,11 @@ test("a refund whose reply was lost can be repeated safely", async () => {
   const made = razorpay.refunds.size;
   razorpay.nextRefund = "lose-reply";
 
-  const lost = await refund(deposit.id);
+  const lost = await refund(deposit);
   assert.equal(lost.status, 502);
   assert.equal(await balance(deposit.wallet), 0n, "the money stays held");
 
-  assert.equal((await refund(deposit.id)).body.status, "pending");
+  assert.equal((await refund(deposit)).body.status, "pending");
   assert.equal(razorpay.refunds.size, made + 1);
 });
 
@@ -226,42 +234,44 @@ test("a refund webhook may arrive before the refund reply", async () => {
   razorpay.beforeReply = async (receipt) => {
     outcome = (await deliver(refundEvent("processed", receipt))).outcome;
   };
-  assert.equal((await refund(deposit.id)).status, 202);
+  assert.equal((await refund(deposit)).status, 202);
   assert.equal(outcome, "applied");
-  assert.equal((await refund(deposit.id)).body.status, "processed");
+  assert.equal((await refund(deposit)).body.status, "processed");
 });
 
 test("a rejected or failed refund returns the money and can be tried again", async () => {
   const deposit = await paidDeposit();
   razorpay.nextRefund = "reject";
-  const refused = await refund(deposit.id);
+  const refused = await refund(deposit);
   assert.equal(refused.body.status, "failed");
   assert.match(refused.body.reason, /Not enough balance/);
   assert.equal(await balance(deposit.wallet), 500_00n);
 
-  const second = await refund(deposit.id);
+  const second = await refund(deposit);
   assert.equal((await deliver(refundEvent("failed", second.body.id))).outcome, "applied");
   assert.equal(await balance(deposit.wallet), 500_00n);
 
-  assert.equal((await refund(deposit.id)).body.status, "pending");
+  assert.equal((await refund(deposit)).body.status, "pending");
   assert.equal(await balance(deposit.wallet), 0n);
 });
 
 test("refunds that cannot be made are refused", async () => {
   const unpaid = await startDeposit();
-  assert.equal((await refund(unpaid.id)).status, 400);
-  assert.equal((await refund(randomUUID())).status, 404);
+  assert.equal((await refund(unpaid)).status, 400);
+  assert.equal((await refund({ ...unpaid, id: randomUUID() })).status, 404);
 
   const spent = await paidDeposit();
   await withdraw({ walletId: spent.wallet, amountPaise: "100", upiId: "asha@upi" });
   const made = razorpay.refunds.size;
-  assert.equal((await refund(spent.id)).body.code, "insufficient_funds");
+  assert.equal((await refund(spent)).body.code, "insufficient_funds");
   assert.equal(razorpay.refunds.size, made);
   assert.match((await deliver(refundEvent("processed", null))).outcome, /unknown refund/);
 });
 
-const withdraw = (payload: object, key: string = randomUUID()) =>
-  call("/withdrawals", payload, { "Idempotency-Key": key });
+const withdraw = (
+  { walletId, ...payload }: { walletId: string; amountPaise: string; upiId: string },
+  key: string = randomUUID(),
+) => call(walletId, "/withdrawals", payload, { "Idempotency-Key": key });
 
 test("a withdrawal pays out once, however often it is sent", async () => {
   const { wallet } = await paidDeposit();
@@ -278,6 +288,15 @@ test("a withdrawal pays out once, however often it is sent", async () => {
 
   const reused = await withdraw({ ...request, amountPaise: "30000" }, key);
   assert.equal(reused.body.code, "idempotency_key_reused");
+});
+
+test("many different withdrawals from one wallet at once do not deadlock", async () => {
+  const { wallet } = await paidDeposit();
+  const request = { walletId: wallet, amountPaise: "1000", upiId: "asha@upi" };
+  const results = await Promise.all(Array.from({ length: 60 }, () => withdraw(request)));
+  assert.equal(results.filter((r) => r.status === 202).length, 50);
+  assert.equal(results.filter((r) => r.body.code === "insufficient_funds").length, 10);
+  assert.equal(await balance(wallet), 0n);
 });
 
 test("a failed withdrawal returns the money", async () => {
@@ -310,15 +329,9 @@ test("a withdrawal cut off halfway keeps the money held until it is retried", as
 
 test("bad deposits and withdrawals are refused", async () => {
   const { wallet } = await paidDeposit();
-  const gateway = await systemAccount(pool, "gateway");
-  const outgoing = await systemAccount(pool, "outgoing");
   const upi = "asha@upi";
 
-  assert.equal((await call("/deposits", { walletId: wallet, amountPaise: "99" })).status, 400);
-  for (const walletId of [gateway, outgoing, randomUUID()]) {
-    assert.equal((await call("/deposits", { walletId, amountPaise: "100" })).status, 404);
-    assert.equal((await withdraw({ walletId, amountPaise: "100", upiId: upi })).status, 404);
-  }
+  assert.equal((await call(wallet, "/deposits", { amountPaise: "99" })).status, 400);
   assert.equal((await withdraw({ walletId: wallet, amountPaise: "100", upiId: "x" })).status, 400);
   const tooMuch = await withdraw({ walletId: wallet, amountPaise: "50001", upiId: upi });
   assert.equal(tooMuch.body.code, "insufficient_funds");
@@ -326,16 +339,28 @@ test("bad deposits and withdrawals are refused", async () => {
 
 test("the system's own accounts cannot be used as wallets", async () => {
   const { wallet } = await paidDeposit();
-  const outgoing = await systemAccount(pool, "outgoing");
-  assert.equal((await call(`/wallets/${outgoing}`)).status, 404);
-  const transfer = { from: wallet, to: outgoing, amountPaise: "100", description: "x" };
-  const result = await call("/transfers", transfer, { "Idempotency-Key": randomUUID() });
-  assert.equal(result.status, 400);
+  for (const code of ["gateway", "outgoing", "fees", "payouts"] as const) {
+    const to = await systemAccount(pool, code);
+    const t = { from: wallet, to, amountPaise: 1_00n, description: "x" };
+    await assert.rejects(transfer(pool, t), /is not a wallet/);
+  }
+});
+
+test("a deposit can only be seen, paid or refunded by its owner", async () => {
+  const deposit = await paidDeposit();
+  const { id: stranger } = await helpers.wallet(pool);
+  const made = razorpay.refunds.size;
+  assert.equal((await call(stranger, `/deposits/${deposit.id}`)).status, 404);
+  assert.equal((await call(stranger, `/deposits/${deposit.id}/pay`)).status, 404);
+  assert.equal((await refund({ id: deposit.id, wallet: stranger })).status, 404);
+  assert.equal(razorpay.refunds.size, made);
+  assert.equal(await balance(deposit.wallet), 500_00n);
 });
 
 test("the payment page shows the amount and only the public key", async () => {
   const deposit = await startDeposit("12050");
-  const page = await api.inject({ url: `/deposits/${deposit.id}/pay` });
+  const { cookie } = owners.get(deposit.wallet)!;
+  const page = await api.inject({ url: `/deposits/${deposit.id}/pay`, headers: { cookie } });
   assert.match(page.body, /₹120\.50/);
   assert.match(page.body, /rzp_test_key/);
   assert.doesNotMatch(page.body, /key-secret|webhook-secret/);

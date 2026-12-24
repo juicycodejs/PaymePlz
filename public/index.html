@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width">
+    <title>PaymePlz</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="app.js" type="module"></script>
+  </head>
+  <body>
+    <main>
+      <h1>PaymePlz</h1>
+      <p class="note">A demo with test money only. Do not reuse a real password.</p>
+
+      <section id="welcome" hidden>
+        <form id="login">
+          <h2>Log in</h2>
+          <label>Email <input name="email" type="email" autocomplete="email" required></label>
+          <label>Password
+            <input name="password" type="password" autocomplete="current-password" required>
+          </label>
+          <button>Log in</button>
+        </form>
+        <form id="signup">
+          <h2>Create an account</h2>
+          <label>Name <input name="name" autocomplete="name" maxlength="200" required></label>
+          <label>Email <input name="email" type="email" autocomplete="email" required></label>
+          <label>Password (10 characters or more)
+            <input name="password" type="password" autocomplete="new-password" minlength="10"
+              maxlength="200" required>
+          </label>
+          <button>Create account</button>
+        </form>
+      </section>
+
+      <section id="home" hidden>
+        <p>Hello, <span id="name"></span></p>
+        <p class="balance" id="balance"></p>
+        <form id="deposit" hidden>
+          <h2>Add money</h2>
+          <label>Amount in rupees
+            <input name="amount" inputmode="decimal" placeholder="500" required>
+          </label>
+          <button>Continue to payment</button>
+        </form>
+        <button id="logout" class="plain">Log out</button>
+      </section>
+
+      <p id="message" role="alert"></p>
+    </main>
+  </body>
+</html>

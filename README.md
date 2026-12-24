@@ -42,31 +42,39 @@ npm test
 The tests create and rebuild their own databases, named `paymeplz_test_*`. To use
 another Postgres server, set `DATABASE_URL`.
 
-### Try the API
+### Try it
 
-Create two wallets with ₹500 each. This prints their ids:
+Create two users with ₹500 each. This prints their emails and password:
 
 ```bash
 npm run seed
 ```
 
-Start the server:
+Start the server, then open <http://localhost:3000> and log in:
 
 ```bash
 npm start
 ```
 
-In another terminal, put in the two ids and send ₹120.50:
+If port 3000 is taken, set `PORT` and `WEBHOOK_PORT` to other numbers.
+
+To see a retry being handled, log in from a terminal and send ₹120.50:
 
 ```bash
-curl -i localhost:3000/transfers \
+curl -c cookies.txt localhost:3000/login \
   -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: lunch-1' \
-  -d '{"from":"ASHA_ID","to":"RAVI_ID","amountPaise":"12050","description":"Lunch"}'
+  -d '{"email":"asha@example.com","password":"test-password"}'
 ```
 
-Send exactly the same command again. The response has the same transaction id and
-an `Idempotent-Replayed: true` header, and the money has moved only once.
+```bash
+curl -i -b cookies.txt localhost:3000/transfers \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: lunch-1' \
+  -d '{"to":"ravi@example.com","amountPaise":"12050","description":"Lunch"}'
+```
+
+Send the second command again. The response has the same transaction id and an
+`Idempotent-Replayed: true` header, and the money has moved only once.
 
 ### Try a deposit with Razorpay
 
@@ -82,14 +90,8 @@ an `Idempotent-Replayed: true` header, and the money has moved only once.
 6. In the Dashboard, add a webhook with the address
    `https://YOUR-TUNNEL/webhooks/razorpay`, your webhook secret, and the events
    `payment.captured`, `refund.processed` and `refund.failed`.
-7. In another terminal, start a ₹500 deposit into a new wallet:
-
-```bash
-npm run try-deposit
-```
-
-8. Open the first link it prints and pay by UPI as
-   `success@razorpay`. The second link shows the wallet's balance.
+7. Open <http://localhost:3000>, log in, and choose **Add money**. Pay by UPI as
+   `success@razorpay`.
 
 Payments must be captured automatically for the webhook to be sent. If a deposit
 stays unpaid, check the payment capture setting in the Dashboard.
@@ -138,16 +140,21 @@ It only reports what should be impossible:
 
 ## API
 
+Log in first. Every route except the first three needs the login cookie, and works only
+on the logged-in user's own wallet.
+
 | Request | Purpose |
 |---|---|
-| `POST /wallets` | Create a wallet: `{"name"}` |
-| `GET /wallets/:id` | Read a wallet's balance |
-| `POST /transfers` | Move money: `{"from", "to", "amountPaise", "description"}`. Needs an `Idempotency-Key` header |
-| `POST /deposits` | Start a deposit: `{"walletId", "amountPaise"}` |
+| `POST /signup` | Create a user and their wallet: `{"name", "email", "password"}` |
+| `POST /login` | Log in: `{"email", "password"}` |
+| `POST /logout` | End the session |
+| `GET /me` | Your name and balance |
+| `POST /transfers` | Send money: `{"to", "amountPaise", "description"}`, where `to` is an email. Needs an `Idempotency-Key` header |
+| `POST /deposits` | Start a deposit: `{"amountPaise"}` |
 | `GET /deposits/:id` | See whether a deposit is paid |
 | `GET /deposits/:id/pay` | A page to pay it in the browser |
 | `POST /deposits/:id/refund` | Send a whole deposit back |
-| `POST /withdrawals` | Pay out: `{"walletId", "amountPaise", "upiId"}`. Needs an `Idempotency-Key` header |
+| `POST /withdrawals` | Pay out: `{"amountPaise", "upiId"}`. Needs an `Idempotency-Key` header |
 
 The deposit routes exist only when Razorpay is set up. Deposits and withdrawals start
 at ₹1. Withdrawals are simulated: every UPI id succeeds except `failure@razorpay`.
@@ -158,9 +165,13 @@ Amounts are strings of digits, in paise. Errors look like
 | Status | Code | Should the client retry? |
 |---|---|---|
 | 400 | `invalid_request` | No, fix the request |
+| 401 | `not_logged_in`, `invalid_login` | After logging in |
+| 403 | `wrong_origin` | No, the request came from another site |
 | 404 | `account_not_found`, `deposit_not_found` | No |
+| 409 | `email_taken` | No, log in instead |
 | 422 | `insufficient_funds` | Yes, with the same key, once there is money |
 | 422 | `idempotency_key_reused` | No, use a new key for a new transfer |
+| 429 | `too_many_attempts` | Yes, after a minute |
 | 500 | `internal_error` | Yes, with the same key |
 | 502 | `gateway_unavailable` | Yes, with the same key |
 | 502 | `gateway_rejected` | No, Razorpay refused it |
@@ -173,6 +184,8 @@ erDiagram
     transactions ||--|{ entries : "is made of"
     transactions |o--o| transactions : reverses
     idempotency_keys |o--|| transactions : "remembers"
+    users ||--|| accounts : owns
+    users ||--o{ sessions : "logs in with"
     accounts ||--o{ deposits : "are paid into"
     deposits ||--o{ refunds : "sent back by"
     accounts ||--o{ withdrawals : "are paid out by"
@@ -213,6 +226,19 @@ entries.
 **Accounts are locked before they are checked, always in id order.** The lock
 stops two transfers spending the same balance. The fixed order stops A→B and B→A
 from deadlocking.
+
+**The lock is `FOR NO KEY UPDATE`, not `FOR UPDATE`.** Inserting a row that refers to a
+wallet locks the wallet's key. Two withdrawals from one wallet could each hold that lock
+and wait for the other to release it. The test with 60 withdrawals at once found this.
+
+**Requests never say whose money to move.** The wallet comes from the login session, so
+there is no "from" field to forge. Someone else's deposit is reported as not found.
+
+**Routes are protected by default.** They are added inside a group that checks the login.
+A test reads the list of all routes and fails if a new one is public by accident.
+
+**Passwords and session tokens are only stored as hashes.** Passwords use scrypt, which
+is slow on purpose. Session tokens are random, so a fast hash is enough.
 
 **A transfer happens at most once per idempotency key.** The client creates the
 key and sends it again with every retry. The key and the money are saved in one
@@ -272,9 +298,11 @@ the rule above depends on. Two small `fetch` calls replace it.
   is too low. Fees make this easy to meet: a ₹500 payment leaves ₹488.20.
 - Only whole deposits can be refunded. Refunds made in the Razorpay Dashboard are
   reported by reconciliation, but the ledger does not follow them.
-- There is no login, so anyone who can reach the API can move money. The server
-  only listens on `127.0.0.1` for this reason. Login must come before deployment.
-- Idempotency keys are shared by all clients and never expire. Use random UUIDs.
+- Emails are not verified, so someone could sign up with an address that is not theirs.
+  There is no way to reset a password either. Both need a service that sends email.
+- Sending money to an email shows whether it has an account.
+- Attempts to log in are limited for each network address, not for each account.
+- Idempotency keys never expire.
 - Transfers that share an account run one at a time. A very busy account, such
   as the gateway's, will become the bottleneck.
 - Only INR is supported.
@@ -289,6 +317,9 @@ the rule above depends on. Two small `fetch` calls replace it.
 | `src/ledger.ts` | Post, transfer, reverse, check for drift |
 | `migrations/002_idempotency.sql` | The table of used keys |
 | `src/idempotency.ts` | Makes a transfer at most once per key |
+| `migrations/005_users.sql` | Users, sessions and wallet owners |
+| `src/auth.ts` | Signing up, logging in and sessions |
+| `public/` | The web page |
 | `migrations/003_gateway.sql` | Deposits, refunds, withdrawals and webhook events |
 | `src/razorpay.ts` | Settings, API calls and signature check |
 | `src/webhooks.ts` | Receives webhooks and applies each one once |
@@ -299,14 +330,14 @@ the rule above depends on. Two small `fetch` calls replace it.
 | `src/pay-page.ts` | The browser payment page |
 | `src/api.ts` | Routes, input validation and error responses |
 | `src/server.ts` | Starts and stops the API |
-| `src/seed.ts` | Creates wallets to try the API with |
-| `src/try-deposit.ts` | Starts a test deposit on the running server |
+| `src/seed.ts` | Creates users to try the app with |
 | `src/dev-db.ts` | Runs a local Postgres without Docker |
 | `src/db.ts` | Connection pool and transaction helper |
 | `migrations/004_fees.sql` | Fees, and an account for simulated payouts |
 | `src/migrate.ts` | Applies new migrations |
 | `src/demo.ts` | The example above, runnable |
 | `test/ledger.test.ts` | Ledger tests, including races and direct SQL attacks |
+| `test/auth.test.ts` | Login tests, including what one user can do to another |
 | `test/api.test.ts` | API tests, including retries and 1,000 parallel requests |
 | `test/gateway.test.ts` | Gateway tests: duplicate, forged and late webhooks, lost replies |
 | `test/reconcile.test.ts` | Plants each kind of mismatch and checks it is found |

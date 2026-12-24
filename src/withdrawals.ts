@@ -33,7 +33,7 @@ interface Withdrawal {
 const COLUMNS = `id, wallet_id AS "walletId", amount_paise AS "amountPaise",
   upi_id AS "upiId", status, hold_transaction_id AS "holdId"`;
 
-/** Pays out from a wallet, at most once per key. A retry finishes a cut-off attempt. */
+/** Pays out from a wallet, at most once per key and wallet. A retry finishes a cut-off attempt. */
 export async function withdraw(
   pool: pg.Pool,
   send: SendPayout,
@@ -46,7 +46,8 @@ export async function withdraw(
     // As in transferOnce: a second copy of the request waits here for the first.
     const claimed = await client.query<Withdrawal>(
       `INSERT INTO withdrawals (idempotency_key, wallet_id, amount_paise, upi_id)
-       VALUES ($1, $2, $3, $4) ON CONFLICT (idempotency_key) DO NOTHING RETURNING ${COLUMNS}`,
+       VALUES ($1, $2, $3, $4) ON CONFLICT (wallet_id, idempotency_key) DO NOTHING
+       RETURNING ${COLUMNS}`,
       [key, w.walletId, w.amountPaise, w.upiId],
     );
     const created = claimed.rows[0];
@@ -60,15 +61,11 @@ export async function withdraw(
     }
 
     const { rows } = await client.query<Withdrawal>(
-      `SELECT ${COLUMNS} FROM withdrawals WHERE idempotency_key = $1`,
-      [key],
+      `SELECT ${COLUMNS} FROM withdrawals WHERE wallet_id = $1 AND idempotency_key = $2`,
+      [w.walletId, key],
     );
     const first = rows[0]!;
-    const same =
-      first.walletId === w.walletId.toLowerCase() &&
-      first.amountPaise === w.amountPaise &&
-      first.upiId === w.upiId;
-    if (!same) {
+    if (first.amountPaise !== w.amountPaise || first.upiId !== w.upiId) {
       throw new IdempotencyKeyReusedError("This key was already used for a different withdrawal");
     }
     return first;

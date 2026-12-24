@@ -179,9 +179,13 @@ export async function postWithin(
   // Lock the accounts first, so no other transfer can spend the same balance
   // between our check and our write. Always lock in id order: if A->B and B->A
   // locked in different orders, each could wait for the other forever.
+  //
+  // NO KEY UPDATE, not the stronger UPDATE. Inserting a row that refers to a wallet,
+  // such as an idempotency key, locks the wallet's key. Two transfers that both held
+  // that and both asked for UPDATE would deadlock.
   const { rows: accounts } = await client.query<Account>(
     `SELECT ${ACCOUNT_COLUMNS} FROM accounts
-     WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE`,
+     WHERE id = ANY($1::uuid[]) ORDER BY id FOR NO KEY UPDATE`,
     [ids],
   );
   const byId = new Map(accounts.map((account) => [account.id, account]));
