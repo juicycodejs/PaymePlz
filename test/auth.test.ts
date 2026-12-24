@@ -37,6 +37,7 @@ test("signing up creates an empty wallet and logs in", async () => {
   assert.equal(response.statusCode, 201);
   assert.deepEqual((await me(cookieFrom(response))).json(), {
     name: "Asha", email: user.email, balancePaise: "0", canDeposit: true,
+    isAdmin: false,
   });
 });
 
@@ -120,7 +121,7 @@ test("every route needs a login, except the public ones", async () => {
     parents.splice(depth, Infinity, part!);
     for (const method of methods?.split(", ") ?? []) routes.push(`${method} ${parents.join("")}`);
   }
-  for (const known of ["GET /me", "POST /transfers", "POST /deposits/:id/refund"]) {
+  for (const known of ["GET /me", "POST /transfers", "POST /deposits/:id/refund", "POST /admin/check"]) {
     assert.ok(routes.includes(known), `${known} is in ${routes}`);
   }
   const open = [];
@@ -164,6 +165,18 @@ test("guessing passwords is slowed down", async () => {
   for (let i = 0; i < 4; i++) codes.push((await guess()).statusCode);
   assert.deepEqual(codes, [401, 401, 401, 429]);
   await limited.close();
+});
+
+test("someone who is not logged in is sent to the login page, not shown an error", async () => {
+  const headers = { accept: "text/html,application/xhtml+xml" };
+  const response = await app.inject({ url: "/deposits/x/pay", headers });
+  assert.equal(response.statusCode, 302);
+  assert.equal(response.headers.location, "/");
+});
+
+test("balances are not kept in the browser's cache", async () => {
+  const cookie = cookieFrom(await post("/signup", newUser()));
+  assert.equal((await me(cookie)).headers["cache-control"], "no-store");
 });
 
 test("the web page is served with a strict content policy", async () => {

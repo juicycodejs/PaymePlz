@@ -8,15 +8,18 @@ import {
   createSession, EmailTakenError, endSession, findSessionUser, findWalletByEmail,
   InvalidLoginError, logIn, SESSION_DAYS, signUp, type User,
 } from "./auth.ts";
+import { type BooksLine, readBooks } from "./books.ts";
 import {
   type Deposit, DepositNotFoundError, getDeposit, refundDeposit, startDeposit,
 } from "./deposits.ts";
+import { readHistory } from "./history.ts";
 import { IdempotencyKeyReusedError, transferOnce } from "./idempotency.ts";
 import {
   AccountNotFoundError, getWallet, InsufficientFundsError, LedgerError,
 } from "./ledger.ts";
 import { payPage } from "./pay-page.ts";
 import { GatewayRejectedError, GatewayUnavailableError, type Razorpay } from "./razorpay.ts";
+import { reconcileAndRecord } from "./reconcile.ts";
 import { type SendPayout, simulatedPayout, withdraw } from "./withdrawals.ts";
 
 declare module "fastify" {
@@ -56,6 +59,10 @@ class NotLoggedInError extends Error {
   override name = "NotLoggedInError";
 }
 
+class NotAdminError extends Error {
+  override name = "NotAdminError";
+}
+
 export async function buildApi(pool: pg.Pool, options: ApiOptions = {}): Promise<FastifyInstance> {
   const app = Fastify({
     logger: options.logger ?? false,
@@ -64,6 +71,10 @@ export async function buildApi(pool: pg.Pool, options: ApiOptions = {}): Promise
     ajv: { customOptions: { coerceTypes: false, removeAdditional: false } },
   });
   app.setErrorHandler((error: Error & { statusCode?: number }, request, reply) => {
+    // Someone opening a page gets the login form. A program gets an error it can read.
+    if (error instanceof NotLoggedInError && request.headers.accept?.includes("text/html")) {
+      return reply.redirect("/");
+    }
     const [status, code] = classify(error);
     if (status >= 500) request.log.error(error);
     if (status === 500) {
@@ -100,7 +111,9 @@ export async function buildApi(pool: pg.Pool, options: ApiOptions = {}): Promise
   // Every route added in here needs a login. A new route is protected by default.
   await app.register(async (members) => {
     members.decorateRequest("user");
-    members.addHook("onRequest", async (request) => {
+    members.addHook("onRequest", async (request, reply) => {
+      // Balances must not stay in the browser's cache after logging out.
+      reply.header("Cache-Control", "no-store");
       const token = request.cookies.session;
       const user = token && (await findSessionUser(pool, token));
       if (!user) throw new NotLoggedInError("Log in first");
@@ -108,6 +121,13 @@ export async function buildApi(pool: pg.Pool, options: ApiOptions = {}): Promise
     });
     addWalletRoutes(members, pool, options);
     if (options.razorpay) addDepositRoutes(members, pool, options.razorpay);
+
+    await members.register(async (admins) => {
+      admins.addHook("onRequest", async ({ user }) => {
+        if (!user.isAdmin) throw new NotAdminError("Only an admin can do this");
+      });
+      addAdminRoutes(admins, pool, options);
+    });
   });
 
   return app;
@@ -165,8 +185,34 @@ function addWalletRoutes(app: FastifyInstance, pool: pg.Pool, options: ApiOption
       email: user.email,
       balancePaise: balancePaise.toString(),
       canDeposit: Boolean(options.razorpay),
+      isAdmin: user.isAdmin,
     };
   });
+
+  app.get<{ Querystring: { before?: string } }>(
+    "/me/history",
+    {
+      schema: {
+        querystring: {
+          type: "object",
+          additionalProperties: false,
+          properties: { before: { type: "string", pattern: "^[0-9]{1,18}$" } },
+        },
+      },
+    },
+    async ({ user, query }) => {
+      const { items, next } = await readHistory(pool, user.walletId, query.before);
+      return {
+        items: items.map((item) => ({
+          ...item,
+          id: item.id.toString(),
+          amountPaise: item.amountPaise.toString(),
+          balancePaise: item.balancePaise.toString(),
+        })),
+        next: next?.toString() ?? null,
+      };
+    },
+  );
 
   app.post<{
     Body: { to: string; amountPaise: string; description: string };
@@ -181,12 +227,16 @@ function addWalletRoutes(app: FastifyInstance, pool: pg.Pool, options: ApiOption
     },
     async (request, reply) => {
       const { to, amountPaise, description } = request.body;
+      const recipient = await findWalletByEmail(pool, to);
+      if (recipient === request.user.walletId) {
+        throw new LedgerError("You cannot send money to yourself.");
+      }
       const { transactionId, replayed } = await transferOnce(
         pool,
         request.headers["idempotency-key"],
         {
           from: request.user.walletId,
-          to: await findWalletByEmail(pool, to),
+          to: recipient,
           amountPaise: BigInt(amountPaise),
           description,
         },
@@ -263,8 +313,39 @@ function addDepositRoutes(app: FastifyInstance, pool: pg.Pool, razorpay: Razorpa
   });
 }
 
+function addAdminRoutes(app: FastifyInstance, pool: pg.Pool, options: ApiOptions): void {
+  const { razorpay, sendPayout } = options;
+  const readAll = async () => {
+    const { held, owed, users } = await readBooks(pool);
+    const { rows } = await pool.query<{ report: object; at: Date }>(
+      `SELECT report, finished_at AS at FROM reconciliation_runs ORDER BY id DESC LIMIT 1`,
+    );
+    const present = ({ name, amountPaise }: BooksLine) => ({
+      name,
+      amountPaise: amountPaise.toString(),
+    });
+    return {
+      held: held.map(present),
+      owed: owed.map(present),
+      users,
+      canCheck: Boolean(razorpay),
+      lastCheck: rows[0] ? { ...rows[0].report, at: rows[0].at } : null,
+    };
+  };
+
+  app.get("/admin/books", readAll);
+
+  if (razorpay) {
+    app.post("/admin/check", async () => {
+      await reconcileAndRecord(pool, razorpay, { sendPayout });
+      return readAll();
+    });
+  }
+}
+
 function classify(error: Error & { statusCode?: number }): [status: number, code: string] {
   if (error instanceof NotLoggedInError) return [401, "not_logged_in"];
+  if (error instanceof NotAdminError) return [403, "not_admin"];
   if (error instanceof InvalidLoginError) return [401, "invalid_login"];
   if (error instanceof EmailTakenError) return [409, "email_taken"];
   if (error instanceof InsufficientFundsError) return [422, "insufficient_funds"];

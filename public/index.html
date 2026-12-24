@@ -4,15 +4,63 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width">
     <title>PaymePlz</title>
+    <link rel="icon" href="favicon.svg">
+    <link rel="preload" href="fonts/anek-latin.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="stylesheet" href="style.css">
     <script src="app.js" type="module"></script>
   </head>
-  <body>
-    <main>
-      <h1>PaymePlz</h1>
-      <p class="note">A demo with test money only. Do not reuse a real password.</p>
 
-      <section id="welcome" hidden>
+  <!-- The page is an open ledger book: the red cloth cover on the left, the ruled page on
+       the right. app.js sets data-view to "loading", "welcome", "ledger" or "books". -->
+  <body data-view="loading">
+    <header class="cover">
+      <h1 class="brand">PaymePlz</h1>
+
+      <div class="when-out">
+        <p class="motto">Every rupee, written down twice.</p>
+        <p>A wallet built on double-entry bookkeeping. It only uses test money.</p>
+      </div>
+
+      <div class="when-in">
+        <p class="balance-label">You have</p>
+        <p class="balance" id="balance"></p>
+
+        <div class="actions" role="group" aria-label="Move money">
+          <button type="button" data-action="send" aria-pressed="true">Send</button>
+          <button type="button" data-action="add" aria-pressed="false">Add</button>
+          <button type="button" data-action="withdraw" aria-pressed="false">Withdraw</button>
+        </div>
+
+        <form id="send" class="on-cover">
+          <label>Their email <input name="to" type="email" autocomplete="off" required></label>
+          <label>Rupees <input name="amount" inputmode="decimal" autocomplete="off" required></label>
+          <label>What for <input name="description" maxlength="200" autocomplete="off" required></label>
+          <button>Send money</button>
+        </form>
+        <form id="add" class="on-cover" hidden>
+          <label>Rupees <input name="amount" inputmode="decimal" autocomplete="off" required></label>
+          <button>Continue to Razorpay</button>
+        </form>
+        <form id="withdraw" class="on-cover" hidden>
+          <label>UPI ID
+            <input name="upiId" placeholder="name@bank" pattern="[a-zA-Z0-9._\-]{2,100}@[a-zA-Z0-9]{2,60}"
+              title="A UPI ID looks like name@bank" autocomplete="off" required>
+          </label>
+          <label>Rupees <input name="amount" inputmode="decimal" autocomplete="off" required></label>
+          <p>Withdrawals are simulated. Nothing is sent to your bank.</p>
+          <button>Withdraw money</button>
+        </form>
+        <p id="notice" role="status"></p>
+
+        <p class="signed-in">
+          <span id="email"></span>
+          <button type="button" id="logout" class="quiet">Log out</button>
+        </p>
+      </div>
+    </header>
+
+    <main class="page">
+      <section class="when-out entrance">
         <form id="login">
           <h2>Log in</h2>
           <label>Email <input name="email" type="email" autocomplete="email" required></label>
@@ -20,33 +68,70 @@
             <input name="password" type="password" autocomplete="current-password" required>
           </label>
           <button>Log in</button>
+          <p>New here? <button type="button" class="link" data-show="signup">Create an account</button></p>
         </form>
-        <form id="signup">
+        <form id="signup" hidden>
           <h2>Create an account</h2>
           <label>Name <input name="name" autocomplete="name" maxlength="200" required></label>
           <label>Email <input name="email" type="email" autocomplete="email" required></label>
-          <label>Password (10 characters or more)
+          <label>Password
             <input name="password" type="password" autocomplete="new-password" minlength="10"
-              maxlength="200" required>
+              maxlength="200" aria-describedby="password-help" required>
           </label>
+          <p id="password-help">10 characters or more. Do not reuse a real one.</p>
           <button>Create account</button>
+          <p>Have an account? <button type="button" class="link" data-show="login">Log in</button></p>
         </form>
+        <p id="entrance-notice" role="alert"></p>
       </section>
 
-      <section id="home" hidden>
-        <p>Hello, <span id="name"></span></p>
-        <p class="balance" id="balance"></p>
-        <form id="deposit" hidden>
-          <h2>Add money</h2>
-          <label>Amount in rupees
-            <input name="amount" inputmode="decimal" placeholder="500" required>
-          </label>
-          <button>Continue to payment</button>
-        </form>
-        <button id="logout" class="plain">Log out</button>
+      <nav class="when-in views" id="views" aria-label="Views" hidden>
+        <button type="button" data-view="ledger">Your ledger</button>
+        <button type="button" data-view="books">The books</button>
+      </nav>
+
+      <section class="when-ledger">
+        <h2 id="ledger-title">Your ledger</h2>
+        <p id="ledger-notice" role="status"></p>
+        <table aria-labelledby="ledger-title" id="ledger">
+          <thead>
+            <tr>
+              <th scope="col">Date</th>
+              <th scope="col">Details</th>
+              <th scope="col" class="number">In</th>
+              <th scope="col" class="number">Out</th>
+              <th scope="col" class="number">Balance</th>
+            </tr>
+          </thead>
+          <tbody id="entries"></tbody>
+        </table>
+        <p id="empty" hidden>
+          No entries yet. Add money, or ask someone to send some to your email address.
+        </p>
+        <button type="button" id="older" hidden>Show older entries</button>
       </section>
 
-      <p id="message" role="alert"></p>
+      <section class="when-books">
+        <h2>The books</h2>
+        <p id="books-summary"></p>
+        <div class="account">
+          <table>
+            <caption>Where the money went</caption>
+            <tbody id="held"></tbody>
+            <tfoot id="held-total"></tfoot>
+          </table>
+          <table>
+            <caption>Whose money it is</caption>
+            <tbody id="owed"></tbody>
+            <tfoot id="owed-total"></tfoot>
+          </table>
+        </div>
+
+        <h3>Razorpay</h3>
+        <div id="check-result"></div>
+        <button type="button" id="check">Check against Razorpay</button>
+        <p id="books-notice" role="status"></p>
+      </section>
     </main>
   </body>
 </html>

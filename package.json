@@ -13,6 +13,7 @@
     "migrate": "node src/migrate.ts",
     "seed": "node src/seed.ts",
     "reconcile": "node --env-file-if-exists=.env src/reconcile.ts",
+    "make-admin": "node src/make-admin.ts",
     "demo": "node src/demo.ts",
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc"

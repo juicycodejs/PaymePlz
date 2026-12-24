@@ -3,6 +3,8 @@
 A wallet backed by a double-entry ledger. The goal is to never lose or duplicate
 a rupee, even when requests race, repeat or crash.
 
+![A wallet's ledger, with money in, money out and a running balance](docs/ledger.png)
+
 This is a learning project. It only works in Razorpay's test mode, which is free and
 never moves real money. The server refuses to start with a live key.
 
@@ -12,7 +14,8 @@ never moves real money. The server refuses to start with a live key.
 - [x] **2. Safe transfers:** HTTP API, idempotency keys, 1,000-request concurrency tests
 - [x] **3. Gateway integration:** deposits, refunds, signed webhooks, simulated withdrawals
 - [x] **4. Reconciliation:** compare the ledger with the gateway's records
-- [ ] **5. Proof:** dashboard, load and crash tests, live demo
+- [ ] **5. Proof:** fees, login and dashboard are done; load and crash tests and a live
+  demo are next
 
 ## Run it
 
@@ -58,6 +61,15 @@ npm start
 
 If port 3000 is taken, set `PORT` and `WEBHOOK_PORT` to other numbers.
 
+To see the whole ledger, make a user an admin and reload the page. Its **The books**
+view shows both sides of every account, and can check them against Razorpay:
+
+```bash
+npm run make-admin -- asha@example.com
+```
+
+![The books: where the money went, whose money it is, and what Razorpay says](docs/books.png)
+
 To see a retry being handled, log in from a terminal and send ₹120.50:
 
 ```bash
@@ -90,7 +102,7 @@ Send the second command again. The response has the same transaction id and an
 6. In the Dashboard, add a webhook with the address
    `https://YOUR-TUNNEL/webhooks/razorpay`, your webhook secret, and the events
    `payment.captured`, `refund.processed` and `refund.failed`.
-7. Open <http://localhost:3000>, log in, and choose **Add money**. Pay by UPI as
+7. Open <http://localhost:3000>, log in, and choose **Add**. Pay by UPI as
    `success@razorpay`.
 
 Payments must be captured automatically for the webhook to be sent. If a deposit
@@ -98,7 +110,8 @@ stays unpaid, check the payment capture setting in the Dashboard.
 
 ### Without a tunnel
 
-You can skip steps 5 and 6. Pay as above, then ask Razorpay what was paid:
+You can skip steps 5 and 6. Pay as above, then ask Razorpay what was paid. An admin can
+do this with **Check against Razorpay** in the books, and so can this command:
 
 ```bash
 npm run reconcile
@@ -109,7 +122,7 @@ It credits every payment whose webhook never arrived.
 ## Reconciliation
 
 `npm run reconcile` compares the last 7 days with Razorpay's records. Use
-`npm run reconcile -- 30` for 30 days. It exits with code 1 if it finds a problem, so
+`npm run reconcile -- 30` for 30 days. Every result is kept in `reconciliation_runs`. It exits with code 1 if it finds a problem, so
 a scheduler can run it and raise an alarm.
 
 It finishes work that was cut off, which is safe to do more than once:
@@ -149,12 +162,15 @@ on the logged-in user's own wallet.
 | `POST /login` | Log in: `{"email", "password"}` |
 | `POST /logout` | End the session |
 | `GET /me` | Your name and balance |
+| `GET /me/history` | Your entries, newest first, 20 at a time. Add `?before=` and the last id for the next page |
 | `POST /transfers` | Send money: `{"to", "amountPaise", "description"}`, where `to` is an email. Needs an `Idempotency-Key` header |
 | `POST /deposits` | Start a deposit: `{"amountPaise"}` |
 | `GET /deposits/:id` | See whether a deposit is paid |
 | `GET /deposits/:id/pay` | A page to pay it in the browser |
 | `POST /deposits/:id/refund` | Send a whole deposit back |
 | `POST /withdrawals` | Pay out: `{"amountPaise", "upiId"}`. Needs an `Idempotency-Key` header |
+| `GET /admin/books` | The whole ledger and the last check. Admins only |
+| `POST /admin/check` | Check against Razorpay now. Admins only |
 
 The deposit routes exist only when Razorpay is set up. Deposits and withdrawals start
 at ₹1. Withdrawals are simulated: every UPI id succeeds except `failure@razorpay`.
@@ -167,6 +183,7 @@ Amounts are strings of digits, in paise. Errors look like
 | 400 | `invalid_request` | No, fix the request |
 | 401 | `not_logged_in`, `invalid_login` | After logging in |
 | 403 | `wrong_origin` | No, the request came from another site |
+| 403 | `not_admin` | No |
 | 404 | `account_not_found`, `deposit_not_found` | No |
 | 409 | `email_taken` | No, log in instead |
 | 422 | `insufficient_funds` | Yes, with the same key, once there is money |
@@ -237,6 +254,9 @@ there is no "from" field to forge. Someone else's deposit is reported as not fou
 **Routes are protected by default.** They are added inside a group that checks the login.
 A test reads the list of all routes and fails if a new one is public by accident.
 
+**The web app cannot make anyone an admin.** That takes access to the database, so a bug
+in the app cannot do it.
+
 **Passwords and session tokens are only stored as hashes.** Passwords use scrypt, which
 is slow on purpose. Session tokens are random, so a fast hash is enough.
 
@@ -245,6 +265,10 @@ key and sends it again with every retry. The key and the money are saved in one
 database transaction, so a crash leaves both or neither. If two copies arrive
 together, the primary key makes the second wait for the first, then it returns the
 first one's result.
+
+**The web page keeps a key until it knows the result.** If the connection drops halfway
+through a transfer and the user presses the button again, the same key goes out. A refused
+transfer gets a new key next time.
 
 **A failed transfer does not use up its key.** Nothing was saved, so the same
 request can be retried later.
@@ -319,7 +343,11 @@ the rule above depends on. Two small `fetch` calls replace it.
 | `src/idempotency.ts` | Makes a transfer at most once per key |
 | `migrations/005_users.sql` | Users, sessions and wallet owners |
 | `src/auth.ts` | Signing up, logging in and sessions |
-| `public/` | The web page |
+| `public/` | The web page. `money.js` and `api.js` are the parts that handle money |
+| `migrations/006_dashboard.sql` | Admins, and the results of reconciliation |
+| `src/history.ts` | A wallet's entries with a running balance |
+| `src/books.ts` | Both sides of the whole ledger |
+| `src/make-admin.ts` | Makes a user an admin |
 | `migrations/003_gateway.sql` | Deposits, refunds, withdrawals and webhook events |
 | `src/razorpay.ts` | Settings, API calls and signature check |
 | `src/webhooks.ts` | Receives webhooks and applies each one once |
@@ -337,8 +365,13 @@ the rule above depends on. Two small `fetch` calls replace it.
 | `src/migrate.ts` | Applies new migrations |
 | `src/demo.ts` | The example above, runnable |
 | `test/ledger.test.ts` | Ledger tests, including races and direct SQL attacks |
+| `test/dashboard.test.ts` | History, the books, and who may see them |
+| `test/browser.test.ts` | The web page's amounts and idempotency keys |
 | `test/auth.test.ts` | Login tests, including what one user can do to another |
 | `test/api.test.ts` | API tests, including retries and 1,000 parallel requests |
 | `test/gateway.test.ts` | Gateway tests: duplicate, forged and late webhooks, lost replies |
 | `test/reconcile.test.ts` | Plants each kind of mismatch and checks it is found |
 | `test/fake-razorpay.ts` | A stand-in for Razorpay that can be told to fail |
+
+The typeface is [Anek Latin](https://github.com/EkType/Anek) by Ek Type, under the
+[SIL Open Font License](public/fonts/OFL.txt).

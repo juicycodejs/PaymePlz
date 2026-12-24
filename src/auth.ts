@@ -8,6 +8,7 @@ export interface User {
   email: string;
   name: string;
   walletId: string;
+  isAdmin: boolean;
 }
 
 export class EmailTakenError extends Error {
@@ -20,7 +21,8 @@ export class InvalidLoginError extends Error {
 
 export const SESSION_DAYS = 7;
 
-const USER_COLUMNS = `users.id, users.email, users.name, accounts.id AS "walletId"`;
+const USER_COLUMNS = `users.id, users.email, users.name, accounts.id AS "walletId",
+  users.is_admin AS "isAdmin"`;
 
 /** Creates a user and their wallet together, so there is never one without the other. */
 export async function signUp(
@@ -40,7 +42,7 @@ export async function signUp(
       "INSERT INTO accounts (name, type, owner_id) VALUES ($1, 'liability', $2) RETURNING id",
       [user.name, user.id],
     );
-    return { ...user, walletId: wallets[0]!.id };
+    return { ...user, walletId: wallets[0]!.id, isAdmin: false };
   });
 }
 

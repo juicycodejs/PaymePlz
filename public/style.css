@@ -1,47 +1,236 @@
-:root {
-  color-scheme: light dark;
-  --accent: light-dark(#0f766e, #5eead4);
-  --on-accent: light-dark(#ffffff, #042f2e);
-  --line: light-dark(#cbd5d5, #3f4b4b);
+/* Modelled on the bahi-khata, the red cloth-bound ledger of Indian shopkeepers. The
+   typeface is Anek Latin, by Ek Type in Mumbai. */
+@font-face {
+  font-family: "Anek Latin";
+  src: url("fonts/anek-latin.woff2") format("woff2");
+  font-weight: 100 800;
+  font-stretch: 75% 125%;
+  font-display: swap;
 }
+/* Holds the rupee sign, and accented letters in names. */
+@font-face {
+  font-family: "Anek Latin";
+  src: url("fonts/anek-latin-ext.woff2") format("woff2");
+  font-weight: 100 800;
+  font-stretch: 75% 125%;
+  font-display: swap;
+  unicode-range: U+0100-02FF, U+1D00-1EFF, U+20A0-20CF;
+}
+
+:root {
+  --cloth: #a3142e;
+  --cloth-deep: #7f0d22;
+  --paper: #f6f8fc;
+  --rule: #c9d3e8;
+  --ink: #1b2a66;
+  --ink-soft: #55608f;
+  --turmeric: #f5b21a;
+  --spine: 28px;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
-  font: 1rem/1.5 system-ui, sans-serif;
-}
-main {
-  max-width: 26rem;
-  margin: 3rem auto;
-  padding: 0 1rem;
-}
-h1 { margin: 0; }
-h2 { margin: 0; font-size: 1.1rem; }
-.note { margin-top: 0; opacity: 0.75; }
-form {
+  min-height: 100vh;
   display: grid;
-  gap: 0.9rem;
-  margin: 1.5rem 0;
-  padding: 1.25rem;
-  border: 1px solid var(--line);
-  border-radius: 0.5rem;
+  grid-template-columns: minmax(20rem, 25rem) 1fr;
+  background: var(--paper);
+  color: var(--ink);
+  font: 400 1.0625rem/1.45 "Anek Latin", system-ui, sans-serif;
 }
-label { display: grid; gap: 0.25rem; }
-input, button {
-  font: inherit;
-  padding: 0.55rem 0.75rem;
-  border: 1px solid var(--line);
-  border-radius: 0.35rem;
+
+/* Which parts show in which view */
+body[data-view="loading"] :is(.when-in, .when-out, .when-ledger, .when-books),
+body[data-view="welcome"] :is(.when-in, .when-ledger, .when-books),
+body:not([data-view="welcome"]) .when-out,
+body[data-view="ledger"] .when-books,
+body[data-view="books"] .when-ledger { display: none; }
+
+h1, h2, h3, p { margin: 0; }
+h2 { font-size: 1.75rem; font-weight: 600; line-height: 1.15; }
+h3 { font-size: 1.25rem; font-weight: 600; }
+
+/* The cover */
+.cover {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  gap: 2.5rem;
+  padding: 2rem calc(var(--spine) + 2rem) 1.75rem 2rem;
+  /* White thread along the spine, where the pages are sewn in. */
+  background: url("stitch.svg") right 6px top / var(--spine) repeat-y, var(--cloth);
+  color: #fff;
+}
+.cover > div { display: flex; flex-direction: column; flex: 1; }
+.brand { font-size: 1.5rem; font-weight: 700; font-stretch: 115%; line-height: 1; }
+.motto {
+  margin: auto 0 1rem;
+  font-size: clamp(2.25rem, 4.2vw, 3.25rem);
+  font-weight: 700;
+  font-stretch: 85%;
+  line-height: 1;
+  text-wrap: balance;
+}
+.balance-label { opacity: 0.85; }
+.balance {
+  margin-bottom: 1.75rem;
+  font-size: 3rem;
+  font-weight: 700;
+  line-height: 1.05;
+  overflow-wrap: anywhere;
+}
+.actions { display: flex; gap: 0.25rem; margin-bottom: 1.25rem; }
+.actions button {
+  flex: 1;
+  padding: 0.5rem 0.25rem;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  background: none;
+  color: #fff;
+}
+.actions button[aria-pressed="true"] { border-color: var(--turmeric); font-weight: 700; }
+.signed-in {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 1rem;
+  margin-top: auto;
+  padding-top: 2rem;
+}
+#email { overflow-wrap: anywhere; }
+
+/* The page */
+.page { min-width: 0; padding: 2rem clamp(1.25rem, 4vw, 4rem) 4rem; }
+.page > section { max-width: 60rem; }
+.entrance { max-width: 22rem !important; margin: 14vh 0 0; }
+/* An admin's two views are also the headings of the page. */
+.views { display: flex; flex-wrap: wrap; gap: 0 1.75rem; }
+.views button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-soft);
+  font-size: 1.75rem;
+  font-weight: 400;
+  line-height: 1.15;
+}
+.views button[aria-current="true"] { color: var(--ink); font-weight: 600; }
+.views:not([hidden]) ~ section > h2 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+/* Forms and buttons */
+form { display: grid; gap: 1rem; }
+label { display: grid; gap: 0.2rem; }
+input, button { font: inherit; color: inherit; }
+input {
+  width: 100%;
+  padding: 0.55rem 0.7rem;
+  border: 1.5px solid var(--ink-soft);
+  border-radius: 3px;
+  background: #fff;
+  color: var(--ink);
 }
 button {
-  border-color: transparent;
-  background: var(--accent);
-  color: var(--on-accent);
+  justify-self: start;
+  padding: 0.6rem 1.1rem;
+  border: 1.5px solid var(--ink);
+  border-radius: 3px;
+  background: var(--ink);
+  color: #fff;
   font-weight: 600;
   cursor: pointer;
 }
-button.plain {
-  border-color: var(--line);
+button:disabled { opacity: 0.55; cursor: progress; }
+.on-cover input { border-color: transparent; }
+.on-cover button { border-color: var(--turmeric); background: var(--turmeric); color: #33060f; }
+button.link, button.quiet {
+  padding: 0;
+  border: 0;
   background: none;
   color: inherit;
+  font-weight: inherit;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
 }
-.balance { margin: 0; font-size: 2.5rem; font-weight: 700; }
-[hidden] { display: none; }
+:focus-visible { outline: 3px solid var(--turmeric); outline-offset: 2px; }
+.page :focus-visible { outline-color: var(--cloth); }
+#notice { margin-top: 1rem; }
+#entrance-notice { margin-top: 1rem; color: var(--cloth); font-weight: 600; }
+#ledger-notice:not(:empty) { margin-top: 0.75rem; font-weight: 600; }
+
+/* The ledger. Amounts line up on the right, digit under digit. */
+table { width: 100%; border-collapse: collapse; }
+.number { text-align: right; white-space: nowrap; font-feature-settings: "tnum"; }
+#ledger { margin-top: 1.25rem; }
+#ledger th { padding: 0 0.75rem 0.5rem; text-align: left; font-weight: 600; color: var(--ink-soft); }
+#ledger th.number { text-align: right; }
+#ledger td { padding: 0.7rem 0.75rem; border-top: 1px solid var(--rule); vertical-align: top; }
+/* Column rules, as in a printed ledger: these separate In, Out and Balance. */
+#ledger :is(th, td).number { border-left: 1px solid var(--rule); width: 8.5rem; }
+#ledger :is(th, td):first-child { padding-left: 0; white-space: nowrap; color: var(--ink-soft); }
+#ledger td:nth-child(5) { font-weight: 600; }
+.what { font-weight: 600; overflow-wrap: anywhere; }
+.about { color: var(--ink-soft); overflow-wrap: anywhere; }
+.refund { margin-top: 0.35rem; }
+#older { margin-top: 1.5rem; }
+#empty { margin-top: 1.5rem; max-width: 34rem; }
+
+/* The books: two sides that must come to the same total */
+#books-summary { margin: 0.5rem 0 1.75rem; max-width: 40rem; color: var(--ink-soft); }
+.account { display: grid; grid-template-columns: 1fr 1fr; margin-bottom: 2.5rem; }
+.account table { display: grid; grid-template-rows: auto 1fr auto; align-content: start; }
+.account table:first-child { padding-right: 1.5rem; border-right: 3px double var(--cloth); }
+.account table:last-child { padding-left: 1.5rem; }
+.account caption { padding-bottom: 0.5rem; text-align: left; font-size: 1.25rem; font-weight: 600; }
+.account tr { display: flex; justify-content: space-between; gap: 1rem; padding: 0.55rem 0; }
+.account tbody tr { border-top: 1px solid var(--rule); }
+.account tfoot tr { border-top: 2px solid var(--ink); font-size: 1.25rem; font-weight: 700; }
+.account :is(th, td) { padding: 0; font-weight: inherit; text-align: left; }
+#check-result { margin: 0.5rem 0 1.25rem; max-width: 46rem; }
+#check-result ul { margin: 0.25rem 0 0; padding-left: 1.2rem; }
+#check-result h4 { margin: 1rem 0 0; font-size: 1.0625rem; }
+.verdict { font-size: 1.25rem; }
+.verdict.bad, #check-result .problems { color: var(--cloth); }
+#books-notice { margin-top: 1rem; }
+
+/* The payment page */
+body.pay { grid-template-columns: minmax(20rem, 25rem) 1fr; }
+.pay .page { display: grid; align-content: center; justify-items: start; gap: 1.25rem; }
+.pay a { color: inherit; }
+
+@media (max-width: 56rem) {
+  body, body.pay { display: block; }
+  .cover {
+    position: static;
+    min-height: 0;
+    gap: 1.5rem;
+    padding: 1.5rem 1.25rem calc(var(--spine) + 1.25rem);
+    background: url("stitch.svg") left bottom 6px / var(--spine) repeat-x, var(--cloth);
+  }
+  .motto { margin-top: 1rem; }
+  .entrance { margin-top: 0; }
+  .signed-in { padding-top: 1.5rem; }
+}
+@media (max-width: 44rem) {
+  .page { padding-top: 1.5rem; }
+  /* A phone has no room for five columns: the date moves above, the balance goes. */
+  #ledger :is(th, td):nth-child(5), #ledger th:first-child { display: none; }
+  #ledger tr { display: grid; grid-template-columns: 1fr 6.25rem 6.25rem; }
+  #ledger td:first-child { grid-column: 1 / -1; padding: 0.6rem 0 0; }
+  #ledger td:nth-child(n + 2) { border-top: 0; padding-top: 0.1rem; }
+  #ledger :is(th, td):nth-child(2) { padding-left: 0; }
+  #ledger :is(th, td).number { width: auto; padding-inline: 0.4rem; border-left: 0; }
+  .account { grid-template-columns: 1fr; gap: 2rem; }
+  .account table:first-child { padding: 0 0 2rem; border: 0; border-bottom: 3px double var(--cloth); }
+  .account table:last-child { padding: 0; }
+}

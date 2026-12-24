@@ -364,4 +364,9 @@ test("the payment page shows the amount and only the public key", async () => {
   assert.match(page.body, /₹120\.50/);
   assert.match(page.body, /rzp_test_key/);
   assert.doesNotMatch(page.body, /key-secret|webhook-secret/);
+
+  await deliver(paymentCaptured(deposit.order));
+  const paid = await api.inject({ url: `/deposits/${deposit.id}/pay`, headers: { cookie } });
+  assert.match(paid.body, /already paid/);
+  assert.doesNotMatch(paid.body, /checkout\.razorpay\.com/);
 });

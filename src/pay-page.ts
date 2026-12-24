@@ -1,43 +1,42 @@
 import type { Deposit } from "./deposits.ts";
 
-/** A minimal page that opens Razorpay Checkout, for trying deposits in a browser. */
+/** The page that opens Razorpay Checkout for one deposit. */
 export function payPage(deposit: Deposit, keyId: string): string {
-  // Every value here is an id we or Razorpay generated, never text from a user.
-  const checkout = JSON.stringify({ key: keyId, order_id: deposit.orderId, name: "PaymePlz" });
-  const rupees = (Number(deposit.amountPaise) / 100).toFixed(2);
+  // Every value here is a number, or an id we or Razorpay generated. None of it is text
+  // from a user.
+  const digits = deposit.amountPaise.toString().padStart(3, "0");
+  const rupees = `${digits.slice(0, -2)}.${digits.slice(-2)}`;
   return `<!doctype html>
 <html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width">
-<title>Add money to PaymePlz</title>
-<body style="font: 18px system-ui; max-width: 28rem; margin: 4rem auto; padding: 0 1rem">
-<h1>Add ₹${rupees}</h1>
-<p>Test mode: no real money moves.</p>
-<button id="pay" style="font: inherit; padding: .6rem 1.4rem">Pay with Razorpay</button>
-<p id="status" role="status"></p>
-<p><a href="/">Back to your wallet</a></p>
-<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
-<script>
-  const status = document.getElementById("status");
-
-  // Checkout saying "success" only means we should start watching. The wallet is
-  // credited when Razorpay's webhook reaches our server.
-  async function waitForWebhook() {
-    status.textContent = "Payment made. Waiting for Razorpay to confirm it…";
-    for (let i = 0; i < 60; i++) {
-      const deposit = await (await fetch("/deposits/${deposit.id}")).json();
-      if (deposit.status === "paid") {
-        status.textContent = "Done. The money is in your wallet.";
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-    }
-    status.textContent = "No webhook yet. Run npm run reconcile to credit it.";
-  }
-
-  document.getElementById("pay").onclick = () =>
-    new Razorpay({ ...${checkout}, handler: waitForWebhook }).open();
-</script>
-</body>
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width">
+    <title>Add money to PaymePlz</title>
+    <link rel="icon" href="/favicon.svg">
+    <link rel="stylesheet" href="/style.css">
+  </head>
+  <body class="pay">
+    <header class="cover">
+      <h1 class="brand">PaymePlz</h1>
+      <div>
+        <p class="balance-label">Adding to your wallet</p>
+        <p class="balance">₹${rupees}</p>
+      </div>
+    </header>
+    <main class="page">
+      ${deposit.paymentId ? "<h2>This is already paid</h2>" : payButton(deposit, keyId)}
+      <p><a href="/">Back to your ledger</a></p>
+    </main>
+  </body>
 </html>`;
+}
+
+function payButton(deposit: Deposit, keyId: string): string {
+  return `<h2>Pay with Razorpay</h2>
+      <p>This is test mode, so no real money moves. For UPI, use <b>success@razorpay</b>.</p>
+      <button id="pay" data-key="${keyId}" data-order="${deposit.orderId}"
+        data-deposit="${deposit.id}">Open Razorpay</button>
+      <p id="status" role="status"></p>
+      <script src="https://checkout.razorpay.com/v1/checkout.js" defer></script>
+      <script src="/pay.js" type="module"></script>`;
 }

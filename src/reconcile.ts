@@ -53,6 +53,25 @@ export async function reconcile(
   return report;
 }
 
+export const DEFAULT_DAYS = 7;
+
+/** Reconciles the last few days and keeps the report. */
+export async function reconcileAndRecord(
+  pool: pg.Pool,
+  razorpay: Razorpay,
+  options: { days?: number; sendPayout?: SendPayout } = {},
+): Promise<Report> {
+  const { days = DEFAULT_DAYS, sendPayout } = options;
+  const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+  const report = await reconcile(pool, razorpay, { since, sendPayout });
+  // JSON has no BigInt, so amounts are kept as strings of digits.
+  const json = JSON.stringify(report, (_key, value) =>
+    typeof value === "bigint" ? value.toString() : value,
+  );
+  await pool.query("INSERT INTO reconciliation_runs (report) VALUES ($1)", [json]);
+  return report;
+}
+
 /** Is every payment that Razorpay received also in our ledger? */
 async function checkTheirPayments(
   pool: pg.Pool,
@@ -286,7 +305,7 @@ async function loadRefunds(pool: pg.Pool, since: Date): Promise<OurRefund[]> {
 }
 
 if (import.meta.main) {
-  const days = Number(process.argv[2] ?? 7);
+  const days = Number(process.argv[2] ?? DEFAULT_DAYS);
   const config = razorpayConfig(process.env);
   if (!config || !(days > 0)) {
     console.error(config ? "Usage: npm run reconcile -- DAYS" : "Fill in .env first. See the README.");
@@ -295,8 +314,8 @@ if (import.meta.main) {
   const pool = createPool();
   try {
     await migrate(pool);
-    const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-    const { checked, total, fixed, problems } = await reconcile(pool, new Razorpay(config), { since });
+    const report = await reconcileAndRecord(pool, new Razorpay(config), { days });
+    const { checked, total, fixed, problems } = report;
 
     console.log(`Checked ${checked.payments} payments and ${checked.refunds} refunds at Razorpay.`);
     for (const line of fixed) console.log(`  FIXED    ${line}`);
