@@ -10,6 +10,8 @@ export interface Account {
   type: AccountType;
   allowNegative: boolean;
   balancePaise: bigint;
+  /** Set on accounts the system owns, such as the gateway's. Wallets have none. */
+  code: string | null;
 }
 
 export interface Entry {
@@ -33,7 +35,7 @@ export class InsufficientFundsError extends LedgerError {
 }
 
 const ACCOUNT_COLUMNS = `id, name, type, allow_negative AS "allowNegative",
-  balance_paise AS "balancePaise"`;
+  balance_paise AS "balancePaise", code`;
 
 export async function createAccount(
   pool: pg.Pool,
@@ -56,13 +58,30 @@ export async function getAccount(pool: pg.Pool, id: string): Promise<Account> {
   return rows[0];
 }
 
+/** Reads a user's wallet. The system's own accounts are reported as not found. */
+export async function getWallet(pool: pg.Pool, id: string): Promise<Account> {
+  const account = await getAccount(pool, id);
+  if (!isWallet(account)) throw new AccountNotFoundError(`Account ${id} does not exist`);
+  return account;
+}
+
+/** Finds an account the system owns, such as "gateway". */
+export async function systemAccount(
+  db: pg.Pool | pg.PoolClient,
+  code: "gateway" | "outgoing",
+): Promise<string> {
+  const { rows } = await db.query<{ id: string }>("SELECT id FROM accounts WHERE code = $1", [code]);
+  if (!rows[0]) throw new Error(`System account "${code}" is missing. Run the migrations.`);
+  return rows[0].id;
+}
+
 /** Records one balanced movement of money and returns its transaction id. */
 export function postTransaction(
   pool: pg.Pool,
   transaction: { description: string; entries: Entry[] },
 ): Promise<string> {
   return withTransaction(pool, (client) =>
-    post(client, transaction.description, transaction.entries),
+    postWithin(client, transaction.description, transaction.entries),
   );
 }
 
@@ -80,14 +99,15 @@ export function transfer(pool: pg.Pool, t: Transfer): Promise<string> {
 
 /** The same, as one step of a database transaction the caller has already begun. */
 export async function transferWithin(client: pg.PoolClient, t: Transfer): Promise<string> {
-  const { rows } = await client.query<{ id: string }>(
-    "SELECT id FROM accounts WHERE id = ANY($1::uuid[]) AND type <> 'liability'",
+  const { rows } = await client.query<Account>(
+    `SELECT ${ACCOUNT_COLUMNS} FROM accounts WHERE id = ANY($1::uuid[])`,
     [[t.from, t.to]],
   );
-  if (rows[0]) throw new LedgerError(`Account ${rows[0].id} is not a wallet`);
+  const other = rows.find((account) => !isWallet(account));
+  if (other) throw new LedgerError(`Account ${other.id} is not a wallet`);
 
   // Wallets are liabilities: a debit lowers what we owe, a credit raises it.
-  return post(client, t.description, [
+  return postWithin(client, t.description, [
     { accountId: t.from, direction: "debit", amountPaise: t.amountPaise },
     { accountId: t.to, direction: "credit", amountPaise: t.amountPaise },
   ]);
@@ -99,23 +119,29 @@ export function reverseTransaction(
   transactionId: string,
   reason: string,
 ): Promise<string> {
-  return withTransaction(pool, async (client) => {
-    const { rows } = await client.query<Entry>(
-      `SELECT account_id AS "accountId", amount_paise AS "amountPaise",
-              CASE direction WHEN 'debit' THEN 'credit' ELSE 'debit' END AS direction
-       FROM entries WHERE transaction_id = $1`,
-      [transactionId],
-    );
-    if (rows.length === 0) throw new LedgerError(`Transaction ${transactionId} does not exist`);
-    try {
-      return await post(client, reason, rows, transactionId);
-    } catch (error) {
-      if ((error as pg.DatabaseError).constraint === "transactions_reverses_id_key") {
-        throw new LedgerError(`Transaction ${transactionId} is already reversed`);
-      }
-      throw error;
+  return withTransaction(pool, (client) => reverseWithin(client, transactionId, reason));
+}
+
+export async function reverseWithin(
+  client: pg.PoolClient,
+  transactionId: string,
+  reason: string,
+): Promise<string> {
+  const { rows } = await client.query<Entry>(
+    `SELECT account_id AS "accountId", amount_paise AS "amountPaise",
+            CASE direction WHEN 'debit' THEN 'credit' ELSE 'debit' END AS direction
+     FROM entries WHERE transaction_id = $1`,
+    [transactionId],
+  );
+  if (rows.length === 0) throw new LedgerError(`Transaction ${transactionId} does not exist`);
+  try {
+    return await postWithin(client, reason, rows, transactionId);
+  } catch (error) {
+    if ((error as pg.DatabaseError).constraint === "transactions_reverses_id_key") {
+      throw new LedgerError(`Transaction ${transactionId} is already reversed`);
     }
-  });
+    throw error;
+  }
 }
 
 /**
@@ -139,7 +165,7 @@ export async function findBalanceDrift(
   return rows;
 }
 
-async function post(
+export async function postWithin(
   client: pg.PoolClient,
   description: string,
   entries: Entry[],
@@ -179,6 +205,10 @@ async function post(
     [transactionId, ids, entries.map((e) => e.direction), entries.map((e) => e.amountPaise)],
   );
   return transactionId;
+}
+
+function isWallet(account: Account): boolean {
+  return account.type === "liability" && account.code === null;
 }
 
 function balanceChange(account: Account, entry: Entry): bigint {

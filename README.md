@@ -3,13 +3,14 @@
 A wallet backed by a double-entry ledger. The goal is to never lose or duplicate
 a rupee, even when requests race, repeat or crash.
 
-This is a learning project. It must only be used with test money.
+This is a learning project. It only works in Razorpay's test mode, which is free and
+never moves real money. The server refuses to start with a live key.
 
 ## Status
 
 - [x] **1. Ledger core:** accounts, balanced transactions, transfers, reversals
 - [x] **2. Safe transfers:** HTTP API, idempotency keys, 1,000-request concurrency tests
-- [ ] **3. Gateway integration:** deposits, withdrawals, refunds, signed webhooks
+- [x] **3. Gateway integration:** deposits, refunds, signed webhooks, simulated withdrawals
 - [ ] **4. Reconciliation:** compare the ledger with the gateway's records
 - [ ] **5. Proof:** dashboard, load and crash tests, live demo
 
@@ -62,6 +63,33 @@ curl -i localhost:3000/transfers \
 Send exactly the same command again. The response has the same transaction id and
 an `Idempotent-Replayed: true` header, and the money has moved only once.
 
+### Try a deposit with Razorpay
+
+1. Sign up at [razorpay.com](https://razorpay.com) and switch the Dashboard to
+   **Test Mode**. You do not need to complete KYC.
+2. Generate test API keys under Account & Settings → API Keys.
+3. Copy `.env.example` to `.env` and fill in the three values.
+4. Run `npm start`. The API is on port 3000, and webhooks are on port 3001.
+5. Razorpay must be able to reach port 3001, and it does not accept localhost
+   addresses. Open a tunnel to **port 3001 only**, never 3000. Razorpay blocks many
+   tunnel services and suggests [zrok](https://zrok.io).
+6. In the Dashboard, add a webhook with the address
+   `https://YOUR-TUNNEL/webhooks/razorpay`, your webhook secret, and the events
+   `payment.captured`, `refund.processed` and `refund.failed`.
+7. Start a deposit with a wallet id from `npm run seed`:
+
+```bash
+curl localhost:3000/deposits \
+  -H 'Content-Type: application/json' \
+  -d '{"walletId":"ASHA_ID","amountPaise":"50000"}'
+```
+
+8. Open `http://localhost:3000/deposits/DEPOSIT_ID/pay` and pay with one of
+   Razorpay's test methods.
+
+Payments must be captured automatically for the webhook to be sent. If a deposit
+stays unpaid, check the payment capture setting in the Dashboard.
+
 ## API
 
 | Request | Purpose |
@@ -69,6 +97,14 @@ an `Idempotent-Replayed: true` header, and the money has moved only once.
 | `POST /wallets` | Create a wallet: `{"name"}` |
 | `GET /wallets/:id` | Read a wallet's balance |
 | `POST /transfers` | Move money: `{"from", "to", "amountPaise", "description"}`. Needs an `Idempotency-Key` header |
+| `POST /deposits` | Start a deposit: `{"walletId", "amountPaise"}` |
+| `GET /deposits/:id` | See whether a deposit is paid |
+| `GET /deposits/:id/pay` | A page to pay it in the browser |
+| `POST /deposits/:id/refund` | Send a whole deposit back |
+| `POST /withdrawals` | Pay out: `{"walletId", "amountPaise", "upiId"}`. Needs an `Idempotency-Key` header |
+
+The deposit routes exist only when Razorpay is set up. Deposits and withdrawals start
+at ₹1. Withdrawals are simulated: every UPI id succeeds except `failure@razorpay`.
 
 Amounts are strings of digits, in paise. Errors look like
 `{"code": "insufficient_funds", "message": "..."}`.
@@ -76,10 +112,12 @@ Amounts are strings of digits, in paise. Errors look like
 | Status | Code | Should the client retry? |
 |---|---|---|
 | 400 | `invalid_request` | No, fix the request |
-| 404 | `account_not_found` | No |
+| 404 | `account_not_found`, `deposit_not_found` | No |
 | 422 | `insufficient_funds` | Yes, with the same key, once there is money |
 | 422 | `idempotency_key_reused` | No, use a new key for a new transfer |
 | 500 | `internal_error` | Yes, with the same key |
+| 502 | `gateway_unavailable` | Yes, with the same key |
+| 502 | `gateway_rejected` | No, Razorpay refused it |
 
 ## How it works
 
@@ -89,6 +127,9 @@ erDiagram
     transactions ||--|{ entries : "is made of"
     transactions |o--o| transactions : reverses
     idempotency_keys |o--|| transactions : "remembers"
+    accounts ||--o{ deposits : "are paid into"
+    deposits ||--o{ refunds : "sent back by"
+    accounts ||--o{ withdrawals : "are paid out by"
 ```
 
 A transaction is a set of entries whose debits equal its credits. When Asha adds
@@ -135,8 +176,38 @@ first one's result.
 **A failed transfer does not use up its key.** Nothing was saved, so the same
 request can be retried later.
 
+**Only a signed webhook credits a wallet.** A browser can claim that a payment
+worked, so its word is not used. The signature is checked against the raw bytes,
+because parsing and re-writing JSON can change them.
+
+**A repeated webhook does nothing.** The event id is saved in the same database
+transaction as its effect. The deposit also remembers its payment, so two different
+events about one payment still credit it once. Every event is kept with its outcome.
+
+**Money leaves in two steps.** Razorpay is slow and can fail, and no database
+transaction can include it. So the money is first held, then sent:
+
+| Step | Debit | Credit |
+|---|---|---|
+| Hold | Wallet | Outgoing |
+| Settle, once it has left | Outgoing | Gateway |
+| Release, if it failed | Outgoing | Wallet |
+
+**No reply is not a failure.** If Razorpay times out, the refund may have happened.
+Giving the money back could pay the user twice, so it stays held. Repeating the
+request uses the same key, so Razorpay refunds once.
+
+**The Razorpay SDK is not used.** It drops the `X-Refund-Idempotency` header that
+the rule above depends on. Two small `fetch` calls replace it.
+
 ## Known limitations
 
+- Withdrawals are simulated. Real payouts need RazorpayX, a separate product.
+- A missed webhook leaves a deposit unpaid, and an interrupted refund waits until
+  someone repeats the request. Reconciliation will find both in milestone 4.
+- Razorpay's fees are not recorded yet, so the gateway account shows the full amount.
+- Only whole deposits can be refunded. Refunds made in the Razorpay Dashboard are
+  recorded as events, but the ledger does not follow them.
 - There is no login, so anyone who can reach the API can move money. The server
   only listens on `127.0.0.1` for this reason. Login must come before deployment.
 - Idempotency keys are shared by all clients and never expire. Use random UUIDs.
@@ -154,6 +225,13 @@ request can be retried later.
 | `src/ledger.ts` | Post, transfer, reverse, check for drift |
 | `migrations/002_idempotency.sql` | The table of used keys |
 | `src/idempotency.ts` | Makes a transfer at most once per key |
+| `migrations/003_gateway.sql` | Deposits, refunds, withdrawals and webhook events |
+| `src/razorpay.ts` | Settings, API calls and signature check |
+| `src/webhooks.ts` | Receives webhooks and applies each one once |
+| `src/deposits.ts` | Deposits and refunds |
+| `src/withdrawals.ts` | Withdrawals, and the simulated payout |
+| `src/outgoing.ts` | Hold, settle and release |
+| `src/pay-page.ts` | The browser payment page |
 | `src/api.ts` | Routes, input validation and error responses |
 | `src/server.ts` | Starts and stops the API |
 | `src/seed.ts` | Creates wallets to try the API with |
@@ -162,3 +240,5 @@ request can be retried later.
 | `src/demo.ts` | The example above, runnable |
 | `test/ledger.test.ts` | Ledger tests, including races and direct SQL attacks |
 | `test/api.test.ts` | API tests, including retries and 1,000 parallel requests |
+| `test/gateway.test.ts` | Gateway tests: duplicate, forged and late webhooks, lost replies |
+| `test/fake-razorpay.ts` | A stand-in for Razorpay that can be told to fail |
