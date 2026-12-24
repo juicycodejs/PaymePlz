@@ -252,6 +252,9 @@ the rule above depends on. Two small `fetch` calls replace it.
 - Withdrawals are simulated. Real payouts need RazorpayX, a separate product.
 - Reconciliation runs when you start it. A deployment would run it on a schedule.
 - Razorpay's fees are not recorded yet, so the gateway account shows the full amount.
+  Razorpay really holds less: in test mode, a ₹500 payment left ₹488.20. A full refund
+  was then refused with only "invalid request sent". It worked once the account held
+  enough.
 - Only whole deposits can be refunded. Refunds made in the Razorpay Dashboard are
   reported by reconciliation, but the ledger does not follow them.
 - There is no login, so anyone who can reach the API can move money. The server
